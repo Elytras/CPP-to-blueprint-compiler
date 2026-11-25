@@ -4351,12 +4351,11 @@ bool FCompiler::Collect(std::string* Err)
             if (En.second < Bottom || En.second > Top)
             { *Err = "UE_ENUM(" + Enum + "): " + En.first + " is out of range (the largest value is _MAX's)"; return false; }
         const std::string Leaf = LeafOf(Enum), UeLeaf = LeafOf(CookedQual(Enum));
-        /* An enumerator's FName is <Enum>::<Name>, kept in one global map where the first enum loaded wins
-           (UEnum::AddNamesToMasterList, Enum.cpp 83-94): the game's enum of that name would answer every lookup. */
-        if (auto N = Enums.find(UeLeaf); (Owner.empty() || Owner == ModPackage) && N != Enums.end()
-            && N->second.Package.compare(0, ModPackage.size(), ModPackage) != 0)
-        { *Err = "UE_ENUM(" + Enum + "): " + N->second.Package + " already has an enum " + UeLeaf + ", whose enumerator names ("
-                 + UeLeaf + "::...) the engine keeps in one global table; rename it"; return false; }
+        const bool bMine = Owner.empty() || Owner == ModPackage;
+        /* Another package's enum of this name, kept before Enums[Enum] below can overwrite it. */
+        std::optional<std::pair<std::string, FEnumInfo>> Other;
+        if (auto N = Enums.find(UeLeaf); bMine && N != Enums.end() && N->second.Package.compare(0, ModPackage.size(), ModPackage) != 0)
+            Other.emplace(N->first, N->second);
         std::string First = D->second.front().first;
         for (const auto& En : D->second) if (En.second == 0) { First = En.first; break; }
         Enums[Enum] = { PathIn(Owner.empty() ? ModPackage : Owner, CookedQual(Enum)), UeLeaf, U, First };
@@ -4369,7 +4368,43 @@ bool FCompiler::Collect(std::string* Err)
             Enums[Enum].UeDisplay = EnumUeDisplay[Enum];
             Enums[Enum].First = Enums[Enum].UeEntry(First);
         }
-        if (Leaf != Enum && Leaves[Leaf] == 1) Enums.emplace(Leaf, Enums[Enum]);
+        /* An enum of another package with this name is fine: the engine's global table of enumerator FNames,
+           AllEnumNames, is keyed by the enumerator's name alone, and where two enums register one, the first loaded
+           keeps it and the engine only logs "Enum name collision" (UEnum::AddNamesToMasterList, Enum.cpp 261). This
+           enum registers <Name>::<Enumerator>, and so does the other unless it is a plain native enum (CppForm
+           Regular), whose names are bare, `EPMT_General`. Dumper-7 strips the prefix, so a native counts as Regular
+           where no property makes it an enum class and no enumerator is the sentinel a namespaced or enum class gets,
+           `MAX` or `<Name>_MAX` (a Regular one's is off its enumerators' prefix, EPMT_MAX). A real collision warns. */
+        if (Other)
+        {
+            const auto& [Cpp, Info] = *Other;
+            std::set<std::string> Theirs;
+            if (const auto T = EnumDecls.find(Cpp); T != EnumDecls.end())
+                for (const auto& En : T->second) Theirs.insert(Info.UeEntry(En.first));
+            if (Info.Package.compare(0, 8, "/Script/") != 0) Theirs.insert(UeLeaf + "_MAX");    // a UserDefinedEnum's
+            const bool bRegular = Info.Package.compare(0, 8, "/Script/") == 0 && !Info.bEnumClass
+                               && !Theirs.count("MAX") && !Theirs.count(UeLeaf + "_MAX");
+            std::string Clash;
+            if (!bRegular)
+            {
+                std::vector<std::string> Mine;
+                for (const auto& En : D->second) Mine.push_back(Enums[Enum].UeEntry(En.first));
+                Mine.push_back(UeLeaf + "_MAX");
+                for (const auto& M : Mine) if (Theirs.count(M)) Clash += (Clash.empty() ? "" : ", ") + UeLeaf + "::" + M;
+            }
+            if (!Clash.empty())
+                printf("  warning: UE_ENUM(%s): %s has an enum %s too, and the engine gives each enumerator name to the "
+                       "first enum loaded, so %s may name the other's; rename them\n",
+                       Enum.c_str(), Info.Package.c_str(), UeLeaf.c_str(), Clash.c_str());
+        }
+        /* The mod's own enum takes its leaf from a native one: clang spells a use inside its namespace as written.
+           ponytail: the same mod naming the native one bare then gets its own; qualify the native (`::EModuleType`)
+           if one ever must. */
+        if (Leaf != Enum && Leaves[Leaf] == 1)
+        {
+            if (bMine) Enums[Leaf] = Enums[Enum];
+            else Enums.emplace(Leaf, Enums[Enum]);
+        }
         if (Owner.empty() || Owner == ModPackage) ModEnums[Enum] = D->second;
     }
 
@@ -9003,9 +9038,15 @@ void FCompiler::InferFromSources(std::vector<std::pair<std::string, std::string>
     std::set<std::string> Marked;
     for (const auto& M : EnumMarks) Marked.insert(M.first);
     std::map<std::string, std::vector<std::string>> PlainEnums;     // by name, the last segment -> the C++ names
+    /* A native enum is UeApi's, never a mod's, though OwnerOf finds a mod's file by the leaf a mod enum shares
+       (EEE's EModuleType and Engine's). */
+    auto Native = [&](const std::string& Enum) {
+        const auto It = Enums.find(Enum);
+        return It != Enums.end() && It->second.Package.compare(0, 8, "/Script/") == 0;
+    };
     for (const auto& [Enum, Values] : EnumDecls)
         if (auto U = EnumUnderlying.find(Enum); !Values.empty() && !Marked.count(Enum) && U != EnumUnderlying.end()
-            && U->second == "uint8" && !OwnerOf(Enum).empty())
+            && U->second == "uint8" && !Native(Enum) && !OwnerOf(Enum).empty())
             PlainEnums[LeafOf(Enum)].push_back(Enum);
     if (Plain.empty() && PlainEnums.empty()) return;
 

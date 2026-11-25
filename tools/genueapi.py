@@ -392,9 +392,8 @@ def parse_structs(path, pkg):
                 cpp = m.group(1).rsplit("::", 1)[-1]
                 # ponytail: a native qualified because a Blueprint enum shares its name keeps the plain one; two natives
                 # of one name (none in the FSD dump) would want their package's namespace, and the second is left out.
-                # So is one whose Blueprint twin our mods declare (EEE's EModuleType): AssetGen refuses a mod enum
-                # named like an engine one. ponytail: true only of an enum class's names; Engine's EModuleType is a
-                # plain enum (EPMT_General), so the refusal could ask the native's C++ form instead.
+                # So is one whose Blueprint twin our mods declare (EEE's EModuleType). AssetGen takes a mod enum named
+                # like an engine one either way, warning only where an enumerator FName collides.
                 if cpp not in ENUMS and not (cpp != m.group(1) and any(p.endswith("/" + cpp) for p in DECLARED)):
                     if cpp != m.group(1):
                         QUALIFIED[m.group(1)] = cpp

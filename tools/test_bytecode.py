@@ -15710,14 +15710,50 @@ uds_local_init()
 print('ok  UdsLocalInit: a function with a UE_STRUCT local whose defaults are not zero is FUNC_HasDefaults, so the frame '
       'starts the local at the struct defaults')
 enum_max_dup()
-# An enumerator's FName is <Enum>::<Name>, kept in one global table where the first enum loaded wins
-# (UEnum::AddNamesToMasterList): a mod enum named like the game's is refused, and no two test mods share one.
-proves('mod-enums-ue.ue-enum-edialogrestriction')
-refused('EnumNativeClash', '  ClashNs::EDialogRestriction Mode = ClashNs::EDialogRestriction::SinglePlayerOnly;\n',
-        'UE_ENUM(ClashNs::EDialogRestriction): /Script/FSD already has an enum EDialogRestriction',
-        top='namespace ClashNs {\nenum class EDialogRestriction : uint8 { None, SinglePlayerOnly };\nUE_ENUM(EDialogRestriction);\n}\n')
+def enum_native_name():
+    """An enumerator's FName goes in one global table keyed by that name alone, where the first enum loaded keeps it
+    (UEnum::AddNamesToMasterList, Enum.cpp 261). A mod enum named like a native one compiles: it registers
+    <Enum>::<Name>, and collides only with what the native registers the same, which a plain (Regular) native's bare
+    names, EPMT_General, never are. A real collision warns, naming the enumerators."""
+    import tempfile
+
+    def compiled(tmp, mod, top, body):
+        src = os.path.join(tmp, mod + '.cpp')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s'
+                    'class %s : public AActor {\npublic:\n%s};\n}\n' % (mod, top, mod, body))
+        proc = assetgen_compile([src, UEAPI, tmp])
+        assert proc.returncode == 0, (mod, proc.stdout + proc.stderr)
+        return proc.stdout, os.path.join(tmp, 'ClashNs', mod)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Engine's EModuleType is Regular (EPMT_General ... EPMT_MAX): EEE's EModuleType shares no FName with it. The
+        # bare name inside the enum's namespace is the mod's own.
+        proves('mod-enums-ue.enum-native-name')
+        out, base = compiled(tmp, 'EnumNativeName', 'namespace ClashNs {\nenum class EModuleType : uint8 { None_, '
+                             'Transformer, Carver };\nUE_ENUM(EModuleType);\n',
+                             '  EModuleType Kind = EModuleType::Carver;\n')
+        assert 'warning:' not in out, out
+        imports = [(i['class_package'], i['class_name'], i['name']) for i in invariants.Package(base).imports]
+        assert ('/Script/Engine', 'UserDefinedEnum', 'EModuleType') in imports, imports
+        assert ('/Script/CoreUObject', 'Enum', 'EModuleType') not in imports, imports
+        keeps_invariants(base)
+        # FSD's EDialogRestriction is an enum class: EDialogRestriction::None is its FName as it would be the mod's.
+        proves('mod-enums-ue.ue-enum-edialogrestriction')
+        out, base = compiled(tmp, 'EnumNativeClash', 'namespace ClashNs {\nenum class EDialogRestriction : uint8 { None, '
+                             'Quiet };\nUE_ENUM(EDialogRestriction);\n',
+                             '  EDialogRestriction Mode = EDialogRestriction::Quiet;\n')
+        warned = [l for l in out.splitlines() if 'warning: UE_ENUM(ClashNs::EDialogRestriction): /Script/FSD has an '
+                  'enum EDialogRestriction too' in l]
+        assert len(warned) == 1 and 'EDialogRestriction::None, EDialogRestriction::EDialogRestriction_MAX may' \
+            in warned[0], out
+        keeps_invariants(base)
+
+
+enum_native_name()
 enum_names_across_mods()
-print('ok  enumerator names: a UE_ENUM named like a game enum is refused; no two test mods cook one name')
+print('ok  enumerator names: a UE_ENUM named like a native enum compiles, warning where an enumerator FName collides; '
+      'no two test mods cook one name')
 
 
 # ---- REPL: replication and RPCs (invariant_rules/replication.py)
