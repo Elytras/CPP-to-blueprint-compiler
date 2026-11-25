@@ -15710,6 +15710,8 @@ uds_local_init()
 print('ok  UdsLocalInit: a function with a UE_STRUCT local whose defaults are not zero is FUNC_HasDefaults, so the frame '
       'starts the local at the struct defaults')
 enum_max_dup()
+
+
 def enum_native_name():
     """An enumerator's FName goes in one global table keyed by that name alone, where the first enum loaded keeps it
     (UEnum::AddNamesToMasterList, Enum.cpp 261). A mod enum named like a native one compiles: it registers
@@ -15722,9 +15724,11 @@ def enum_native_name():
         with open(src, 'w', encoding='utf-8') as f:
             f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s'
                     'class %s : public AActor {\npublic:\n%s};\n}\n' % (mod, top, mod, body))
-        proc = assetgen_compile([src, UEAPI, tmp])
+        out = os.path.join(tmp, mod, 'FSD', 'Content', '_ElytrasMods', mod)     # staged, for keeps_invariants
+        os.makedirs(out)
+        proc = assetgen_compile([src, UEAPI, out])
         assert proc.returncode == 0, (mod, proc.stdout + proc.stderr)
-        return proc.stdout, os.path.join(tmp, 'ClashNs', mod)
+        return proc.stdout, os.path.join(out, 'ClashNs', mod)
 
     with tempfile.TemporaryDirectory() as tmp:
         # Engine's EModuleType is Regular (EPMT_General ... EPMT_MAX): EEE's EModuleType shares no FName with it. The
