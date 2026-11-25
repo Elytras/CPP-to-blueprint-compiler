@@ -761,6 +761,9 @@ def main():
     owners = [(m["name"], m["manifest"]) for m in mods if m.get("manifest")]
     owned = {m["name"]: {o for o, _s in owners if o == m["name"] or m["name"] in transitive_needs(o, by_name)}
              for m in mods}
+    # A mod an `embed` mod bakes in ships inside that pak (EnemyTemplates in EEE's), so the embedding pak's manifest is
+    # the one held to the contract, over its deps' packages too; the dep's own pak is never shipped and is not checked.
+    carried = {d for m in mods if m.get("embed") for d in transitive_needs(m["name"], by_name)}
     # --only builds the named mods and what they `need`, which an embed bakes in; the rest stay as they are:
     if only:
         unknown = [n for n in only if n not in by_name]
@@ -930,14 +933,15 @@ def main():
             continue
         if no_pak:
             continue
-        # Every root the mod compiled (a Game:: mod's are in a second one), before its deps are embedded beside them.
-        misses = manifest_misses(os.path.join(stage_fsd, "Content"), [o for o in owners if o[0] not in owned[name]])
+        if embed and not embed_deps(dep_stages, stage_fsd, assetgen):
+            failed.append(name)
+            continue
+        # Every root the mod compiled (a Game:: mod's are in a second one) and the deps embedded beside them.
+        misses = [] if name in carried else \
+            manifest_misses(os.path.join(stage_fsd, "Content"), [o for o in owners if o[0] not in owned[name]])
         for line in misses:
             print("%-16s %s" % (name, line))
         if misses:
-            failed.append(name)
-            continue
-        if embed and not embed_deps(dep_stages, stage_fsd, assetgen):
             failed.append(name)
             continue
         if mod.get("net_contract") and not net_contract_holds(stage_content, os.path.join(bp, mod["net_contract"]), name):
