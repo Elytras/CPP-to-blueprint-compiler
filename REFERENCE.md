@@ -782,6 +782,7 @@ the `UKismetStringLibrary` nodes, and text functions the `UKismetTextLibrary` no
 | <a id="string-literals.label-ready"></a>`Label = "Ready";` | A literal where an FString, FName or FText is wanted is a constant of that type, like a value typed on a pin. No conversion node runs. | Yes |
 | <a id="string-literals.fname-named-plain-name"></a>`FName Named = "plain name";`, `FText Literal = "plain text";` | The same as a default. | Yes |
 | <a id="string-literals.fstring"></a>`FString()`, `FName()`, `FText()` | The empty string, None and the empty text. | Yes |
+| <a id="string-literals.fname-blank"></a>`FName Blank = "";`, `Find("")`, `N == ""` | An empty literal where an FName is wanted is None, the same as `FName()`: as a default, an array element, an argument, a local and a comparison operand. The package holds no empty name. | Yes |
 | <a id="string-literals.fname-umlaut-gr-e"></a>`FName Umlaut = "Größe";` | Non-ASCII text is written as UTF-16 and reads back exactly as written, in code and in defaults. It is the same FName you get by converting the string at run time. | Yes |
 | <a id="string-literals.fstring-wide-l-wide"></a>`FString Wide = L"wide";` | An `L`, `u` or `U` literal is a Unicode string constant. | Yes |
 

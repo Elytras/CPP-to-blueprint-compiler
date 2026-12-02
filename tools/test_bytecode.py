@@ -3923,6 +3923,30 @@ def soft_path_values():
     print('ok  a SoftObjectPath default is written in its own form (name, then sub-path), and a PerPlatform value as bCooked + Default')
 
 
+def empty_name():
+    """An empty literal where an FName is wanted is None, wherever it stands: FName("") is NAME_None in the engine,
+    and a package that holds an empty name loads it as a name that is neither (EMM's asset manager then skips the
+    package). So each use compares equal to FName(), and the name table holds no empty entry."""
+    import struct
+    base = asset('EmptyName')
+    names = dumpexp.load(base)[3]
+    proves('string-literals.fname-blank')
+    assert '' not in names and 'None' in names, names
+    for fn in ('ArgIsNone', 'LocalIsNone', 'ElementIsNone', 'AssignedIsNone'):
+        check('EmptyName', fn, lambda: True, [dict()])
+    check('EmptyName', 'EqualsEmpty', lambda N: N.lower() == 'none', [dict(N=n) for n in ('None', 'none', 'Ore')])
+    check('EmptyName', 'Pick', lambda bEmpty: 'None' if bEmpty else 'Ore', [dict(bEmpty=b) for b in (True, False)])
+    # The defaults: `Blank = ""` is the None every FName starts as, so the CDO writes nothing for it, and the array's
+    # first element is the name None.
+    cdo = dump('dumptags.py', base, exports_of(base).index('Default__EmptyName_C'))
+    assert 'Blank [0]' not in cdo and 'Ore [0] NameProperty size=8: Ore' in cdo, cdo
+    raw = bytes.fromhex(re.search(r'Parts \[0\] ArrayProperty size=20 inner=NameProperty: ([0-9a-f]+)', cdo).group(1))
+    count, first, _, second, _ = struct.unpack('<5i', raw)
+    assert (count, names[first], names[second]) == (2, 'None', 'Ore'), (count, names[first], names[second])
+    print('ok  EmptyName: an empty FName literal is None as a default, an element, an argument, a local, an operand '
+          'and a return, and the package holds no empty name')
+
+
 def string_behaviour():
     import runscript
     check('StringTest', 'MakeKey', lambda Prefix, Index: Prefix + '_' + str(Index),
@@ -4227,6 +4251,7 @@ types_defaults()
 native_struct_values()
 soft_path_values()
 string_behaviour()
+empty_name()
 struct_behaviour()
 check('StructTest', 'MakeNative', lambda D: D + 0.5, [dict(D=d) for d in (0.0, 4.0)])
 pointer_behaviour()

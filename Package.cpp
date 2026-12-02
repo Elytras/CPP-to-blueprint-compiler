@@ -445,6 +445,10 @@ int32 FPackage::NameIndex(const std::string& S)
     std::string Base;
     int32 Number = 0;
     SplitName(S, Base, Number);
+    // FName("") is NAME_None in the engine, and no cooked package holds an empty name: one written here loads as a
+    // name that is neither, so `== FName()` fails on it and EMM's asset manager skips the package. Every name the
+    // package writes (a literal in code, a default, an array element) comes through here.
+    if (Base.empty()) Base = "None";
 
     const std::string Key = Lower(Base);
     if (bAppendNames)
