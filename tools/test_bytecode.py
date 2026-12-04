@@ -18596,18 +18596,22 @@ silent_drops()
 def foreign_game_namespace():
     """A class in an absolute `Game::` namespace, in a header of another mod's folder, is that mod's: imported at the path
     its namespace gives, never cooked into the mod that includes the header (the path is the same whoever cooks it, so
-    it used to read as this mod's own). The owner's own compile still cooks it."""
+    it used to read as this mod's own), with or without a UE_CLASS naming that path, as an API's exported headers spell
+    it. The owner's own compile still cooks it."""
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         for d in ('ModA', 'ModB'): os.makedirs(os.path.join(tmp, d))
         head = '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\n'
         a_cls = ('namespace Game::_ElytrasMods::ModA_lib {\nclass UOtherThing : public UObject {\npublic:\n  int32 Count;\n'
-                 '  int32 Bump(int32 N) { return N + Count; }\n};\n}\n')
+                 '  int32 Bump(int32 N) { return N + Count; }\n};\n'
+                 'class UNamedThing : public UObject {\npublic:\n'
+                 '  UE_CLASS("/Game/_ElytrasMods/ModA_lib/UNamedThing", "UNamedThing_C");\n  int32 Count;\n};\n}\n')
         files = {'ModA/A.h': '#pragma once\n' + head + a_cls,
                  'ModA/A.cpp': '#include "A.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/ModA");\n'
                                'class AModA : public AActor {\npublic:\n  int32 G(Game::_ElytrasMods::ModA_lib::UOtherThing *T) { return T->Bump(1); }\n};\n',
                  'ModB/B.cpp': head + '#include "../ModA/A.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/ModB");\n'
-                               'class AModB : public AActor {\npublic:\n  int32 F(Game::_ElytrasMods::ModA_lib::UOtherThing *T) { return T->Bump(2); }\n};\n'}
+                               'class AModB : public AActor {\npublic:\n  int32 F(Game::_ElytrasMods::ModA_lib::UOtherThing *T) { return T->Bump(2); }\n'
+                               '  int32 H(Game::_ElytrasMods::ModA_lib::UNamedThing *T) { return T->Count; }\n};\n'}
         for rel, text in files.items():
             with open(os.path.join(tmp, rel), 'w', encoding='utf-8') as f: f.write(text)
         for mod, cooks in (('ModB', False), ('ModA', True)):
@@ -18616,6 +18620,8 @@ def foreign_game_namespace():
             proc = assetgen_compile([os.path.join(tmp, mod, mod[-1] + '.cpp'), UEAPI, out])
             assert proc.returncode == 0, proc.stdout + proc.stderr
             assert ('Game::_ElytrasMods::ModA_lib::UOtherThing ->' in proc.stdout) == cooks, (mod, proc.stdout)
+            proves('sharing-a-class.include-named')
+            assert ('Game::_ElytrasMods::ModA_lib::UNamedThing ->' in proc.stdout) == cooks, (mod, proc.stdout)
     proves('sharing-a-class.include-turrets-turrets-h')
 
 
