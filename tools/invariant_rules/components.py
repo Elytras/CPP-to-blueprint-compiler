@@ -425,7 +425,9 @@ def ich_template_archetype_nearest(pkg):
     export from its TemplateIndex (AsyncLoading.cpp 2954-2964), copying that object's values. A TemplateIndex that
     skips a parent's own override loses that parent's values wherever this class writes no tag. An inherited
     DefaultSceneRoot's override is ICH-<name>, which no ancestor has, so its archetype is the component class's CDO
-    (InheritableComponentHandler.cpp 104-112)."""
+    (InheritableComponentHandler.cpp 104-112). So is a re-classed override's (AssetGen's CreateDefaultSubobject on an
+    inherited component): FindObjectWithOuter skips a template above that is no kind of its class."""
+    from invariant_rules.scs import class_chain, is_cdo_of
     ci = bp_class(pkg)
     if ci is None: return
     hi, records = ich_records(pkg, ci)
@@ -440,12 +442,20 @@ def ich_template_archetype_nearest(pkg):
         want_flags = RF_Public | RF_ArchetypeObject | RF_InheritableComponentTemplate
         if e['flags'] & want_flags != want_flags:
             yield ti - 1, 'override template %s flags %#x lack Public|ArchetypeObject|InheritableComponentTemplate' % (e['name'], e['flags'])
-        want = None
+        want = named = None
+        klass = pkg.path(e['cls']).lower()
         for p, i in links[1:]:
             j = next((j for j, x in enumerate(p.exports) if x['outer'] == i + 1 and x['name'].lower() == e['name'].lower()), None)
-            if j is not None: want = (p, j); break
+            if j is None: continue
+            named = named or (p, j)
+            paths = [c[2] for c in class_chain(p, p.exports[j]['cls'])]
+            if klass in [(c or '').lower() for c in paths] or None in paths: want = (p, j); break
         got = pkg.path(e['tmpl']) if e['tmpl'] else None
-        if want:
+        if named and not want:
+            if not is_cdo_of(pkg, e['tmpl'], e['cls']):
+                yield ti - 1, 'override template %s is a %s, which no ancestor template of its name is, so its archetype ' \
+                              'is that class\'s CDO, not %s' % (e['name'], pkg.class_of(e['cls']), got)
+        elif want:
             p, j = want
             if got is None or got.lower() != p.path(j + 1).lower():
                 yield ti - 1, 'override template %s is archetyped on %s; the nearest ancestor template is %s' % (e['name'], got, p.path(j + 1))
