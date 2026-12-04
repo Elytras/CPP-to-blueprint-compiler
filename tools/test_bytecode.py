@@ -7788,6 +7788,8 @@ def spawn_runs():
     assert vm.call('OwnClassByMacro') == 'SpawnTest_C'
     proves('staticclass-on-the.weapons-rifle-staticclass')
     assert vm.call('GearClass') == 'USpawnGear_C'       # named in parts, not the UObject it inherits StaticClass from
+    proves('staticclass-on-the.weapons-rifle-staticclass-global')
+    assert vm.call('GlobalGearClass') == 'USpawnGear_C'  # `::Gear::...`: read after the global namespace's `::`
     probe = vm.call('MakeProbe')
     proves('objects-and-widgets.newobject-uenemycontext-this', 'staticclass-on-the.newobject-uenemycontext-this')
     assert (probe.cls, probe.vars['args']) == ('USpawnProbe_C', ('USpawnProbe_C', me)), probe.vars
@@ -12496,6 +12498,42 @@ def native_dispatcher_refusals():
             'EventTriggeredDelegate is a native dispatcher that is not BlueprintAssignable')
 
 
+def dispatch_other_ref():
+    """DispatchOtherRef broadcasts a game Blueprint's dispatcher whose parameter is a non-const reference
+    (ENE_WalkingPlagueheart_C::UpdateShieldStatus): it compiles with a warning, the editor's Call node taking it, and runs
+    the bound handler with the argument; what the handler writes through the reference stays in the broadcast's own
+    parameter block (execCallMulticastDelegate, ScriptCore.cpp 3032-3075), so the caller's array keeps its two items."""
+    base = asset('DispatchOtherRef')
+    keeps_invariants(base)
+    proves('broadcast.heart-updateshieldstatus-broadcast')
+    assert re.search(r'warning: DispatchOtherRef::Fire: UpdateShieldStatus\.Broadcast: .* is a non-const reference of .*'
+                     r'never writes back', LOGS['DispatchOtherRef']), LOGS['DispatchOtherRef']
+    vm = VM(base, {}, Got=0)
+    vm.self.vars['Heart'] = Obj('ENE_WalkingPlagueheart_C')
+    vm.call('Hook')
+    proves('broadcast.heart-updateshieldstatus-broadcast')
+    assert vm.call('Fire') == 2 and vm.self.vars['Got'] == 2, vm.self.vars
+
+
+def dispatch_sig_named():
+    """DispatchSigNamed calls a method of its own named as the editor names a bound event, ending in
+    __DelegateSignature: it has a body, so the call runs it. A call to a dispatcher's own signature is still refused."""
+    base = asset('DispatchSigNamed')
+    keeps_invariants(base)
+    vm = VM(base, {}, Got=1)
+    vm.call('Fire', 3)
+    proves('broadcast.base-bndevt-delegatesignature')
+    assert vm.self.vars['Got'] == 4, vm.self.vars
+    proves('broadcast.onping-delegatesignature-1')
+    refused('DispatchSigCall', '  UE_DISPATCHER(OnPing, int32 N);\n  void Fire() { OnPing__DelegateSignature(1); }\n',
+            "Fire: OnPing__DelegateSignature is the dispatcher's signature, which does nothing when called")
+
+
+dispatch_other_ref()
+print('ok  DispatchOtherRef: a game Blueprint\'s dispatcher with a non-const reference broadcasts, with a warning, and '
+      'writes nothing back')
+dispatch_sig_named()
+print('ok  DispatchSigNamed: a method with a body named ..__DelegateSignature is called; a dispatcher\'s signature is not')
 dispatch_other_fire()
 print('ok  DispatchOtherFire: a broadcast on a sibling\'s and a game Blueprint\'s dispatcher through a pointer names its '
       'class\'s signature and reaches what is bound there')
@@ -14901,7 +14939,9 @@ def class_defaults():
     cdo = pkg.find('Default__ClassDefaults_C')
     got = tag_values(pkg, cdo, pkg.tags(cdo))
     want = {'Kind': CD_ACTOR, 'Pawn': CD_PLAYER, 'Grunt': CD_GRUNT, 'Mine': cd_class('CdOther'),
-            'Self': cd_class('ClassDefaults'), 'Any': CD_OBJECT, 'Kinds': [CD_ACTOR, cd_class('CdOther')]}
+            'Global': cd_class('CdOther'), 'Self': cd_class('ClassDefaults'), 'Any': CD_OBJECT,
+            'Kinds': [CD_ACTOR, cd_class('CdOther')]}
+    proves('staticclass-on-the.weapons-rifle-staticclass-global')   # Global: `::CdOther::StaticClass()`, not AActor
     proves('member-variables.aactor-target',
            'defaults.int32-hits-0',
            'defaults.tsubclassof-aactor-kind-aactor',
@@ -16885,10 +16925,39 @@ def timeline_refusals():
         refused(mod, body, why, base=base)
 
 
+def timelines_game():
+    """TimelinesGame redefines BP_NewSandStorm_C's timeline pin functions, Fadin__UpdateFunc and Fadeout__FinishedFunc.
+    The game's TimelineTemplates name them, and CreateTimelineComponent binds each name on the actor (BindUFunction:
+    FindFunction from the actor's class up), so what it reaches on the child is the child's function of that name: each
+    is the parent's function's override (its super), takes no parameter, and runs its body. With --game the game's
+    templates are read for the names too."""
+    base = asset('TimelinesGame')
+    keeps_invariants(base)
+    pkg = invariants.Package(base)
+    sand = '/Game/Landscape/Biomes/Biomes_Ingame/SandblastedCorridors/BP_NewSandstorm.BP_NewSandStorm_C:'
+    for fn in ('Fadin__UpdateFunc', 'Fadeout__FinishedFunc'):
+        i = next(k for k, e in enumerate(pkg.exports) if e['name'] == fn)
+        proves('declaring-a-timeline.fadin-updatefunc')
+        assert pkg.path(pkg.exports[i]['super']) == sand + fn, (fn, pkg.exports[i]['super'])
+        assert not [q.name for q in pkg.struct(i).props if q.flags & 0x80], (fn, pkg.struct(i).props)    # CPF_Parm
+    if GAME:
+        game = timelines_of(os.path.join(GAME, 'Landscape', 'Biomes', 'Biomes_Ingame', 'SandblastedCorridors', 'BP_NewSandstorm'))
+        assert (game['Fadin']['UpdateFunctionName'], game['Fadeout']['FinishedFunctionName']) == (
+            'Fadin__UpdateFunc', 'Fadeout__FinishedFunc'), game
+    vm = VM(base, {}, Updates=0, Ends=0, Seen=0.0)
+    vm.self.vars['Fadin_ZeroToOne_D260EBF6476C34297BC10A928022C9AF'] = 0.5
+    vm.call('Fadin__UpdateFunc')
+    vm.call('Fadeout__FinishedFunc')
+    proves('declaring-a-timeline.fadin-updatefunc')
+    assert {k: vm.self.vars[k] for k in ('Updates', 'Ends', 'Seen')} == {'Updates': 1, 'Ends': 1, 'Seen': 0.5}, vm.self.vars
+
+
 timelines()
 print('ok  Timelines: UE_TIMELINE cooks the template - length, options, the methods by name, the direction variable - '
       'and a curve per track with its keys sorted and the editor\'s Auto tangents, the component, track and direction '
       'variables with the editor\'s flags; a subclass lists its own; the methods run (and FadingLamp)')
+timelines_game()
+print('ok  TimelinesGame: a child of a game Blueprint overrides the functions its timelines call by name')
 timeline_refusals()
 print('ok  TimelineRefusals: a timeline on no actor, a bad length or option, a track or method of no timeline, a key '
       'of the wrong shape, no keys or times, a method that is no function of the object or takes or returns anything, '

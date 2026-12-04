@@ -60,6 +60,7 @@ public:
   UClass *OwnClass() { return SpawnTest::StaticClass(); }
   UClass *OwnClassByMacro() { return CLASS_OF(SpawnTest); }
   UClass *GearClass() { return Gear::USpawnGear::StaticClass(); }
+  UClass *GlobalGearClass() { return ::Gear::USpawnGear::StaticClass(); }   // from the global namespace
   UObject *MakeProbe() { return NewObject<USpawnProbe>(this); }
 
   /* The outer walks: an actor's nearest and farthest outer of a kind. */
