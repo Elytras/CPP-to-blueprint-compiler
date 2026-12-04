@@ -13084,10 +13084,62 @@ def comp_default_root_inherited():
           'no own scene component, as the editor saves it')
 
 
+def comp_reclass():
+    """CompReclass: `Part = CreateDefaultSubobject<URcPartPlus>("Part");` on a component RcBase declares. The child's
+    override record, keyed on RcBase's node, holds a URcPartPlus template, which the actor's construction builds Part
+    from and stores in the variable; its archetype is URcPartPlus's default object (no template above is a URcPartPlus,
+    and GetArchetype takes only one that IsA the class), so it loads Power 1 from there, not RcBase's 5. RcGrandkid's
+    override is a URcPartPlus too, archetyped on CompReclass's. RcTentacle re-classes a game Blueprint's node, keyed
+    on its dumped guid: the Nemesis tentacle's GrabAttack, as URcGrab with the AttackName vanilla's template sets."""
+    folder = os.path.dirname(asset('CompReclass'))
+    prefix = '/Game/_ElytrasMods/CompReclass/'
+
+    def record(cls):
+        p, ci = class_pkg(os.path.join(folder, cls))
+        recs = [r for c, h, rs in scs.handlers(p) for r in rs]
+        assert len(recs) == 1, (cls, len(recs))
+        return p, recs[0], recs[0].template - 1
+
+    proves('components-a-parent.part-createdefaultsubobject-urcpartplus')
+    for cls, power, arche in (('CompReclass', 1.0, 'URcPartPlus.Default__URcPartPlus_C'),
+                              ('RcGrandkid', 9.0, 'CompReclass.CompReclass_C:Part_GEN_VARIABLE')):
+        p, r, t = record(cls)
+        assert (p.path(r.owner), r.var) == (prefix + 'RcBase.RcBase_C', 'Part'), (cls, p.path(r.owner), r.var)
+        assert p.path(r.comp_class) == p.path(p.exports[t]['cls']) == prefix + 'URcPartPlus.URcPartPlus_C', \
+            (cls, p.path(r.comp_class), p.path(p.exports[t]['cls']))
+        assert p.path(p.exports[t]['tmpl']) == prefix + arche, (cls, p.path(p.exports[t]['tmpl']))
+        got = effective(p, t, 'Power'), effective(p, t, 'Extra')
+        assert got == (power, 2.0), '%s\'s Part loads Power, Extra %s, want (%r, 2.0)' % (cls, got, power)
+        root, attach, made, stored = construct(os.path.join(folder, cls))
+        mp, mi = made['Part']
+        assert mp.path(mp.exports[mi]['cls']) == prefix + 'URcPartPlus.URcPartPlus_C' and stored['Part'], (cls, made['Part'], stored)
+        keeps_invariants(os.path.join(folder, cls))
+    p, r, t = record('RcTentacle')
+    assert (p.path(r.owner), r.var, r.guid.hex()) == ('/Game/Enemies/RivalTech/Terminator/ENE_TerminatorTentacle.ENE_TerminatorTentacle_C',
+                                                      'GrabAttack', 'baa5dcb99a91af42a7f64f85bf89a734'), (p.path(r.owner), r.var, r.guid)
+    assert p.path(p.exports[t]['cls']) == prefix + 'URcGrab.URcGrab_C', p.path(p.exports[t]['cls'])
+    assert p.path(p.exports[t]['tmpl']) == prefix + 'URcGrab.Default__URcGrab_C', p.path(p.exports[t]['tmpl'])
+    assert comp.tag_name(p, p.tag(t, 'AttackName')) == 'Grab', p.tag(t, 'AttackName')
+    keeps_invariants(os.path.join(folder, 'RcTentacle'))
+    proves('components-a-parent.mesh-createdefaultsubobject-in-an-acharacter')
+    refused('ReclassNative', '  ReclassNative() { Mesh = CreateDefaultSubobject<USkeletalMeshComponent>("Mesh"); }\n',
+            'Mesh is a default subobject of the C++ class Character, which keeps its class', base='ACharacter')
+    proves('components-a-parent.part-createdefaultsubobject-urcpartother')
+    refused('ReclassSibling', '  ReclassSibling() { Part = CreateDefaultSubobject<URsOther>("Part"); }\n',
+            'which is a URsPlus above, to a subclass of that; URsOther is none',
+            top='class URsPart : public UActorComponent {};\nclass URsPlus : public URsPart {};\n'
+                'class URsOther : public URsPart {};\nclass RsBase : public AActor {\npublic:\n  UE_COMPONENT(URsPart, Part);\n};\n'
+                'class RsMid : public RsBase {\npublic:\n  RsMid() { Part = CreateDefaultSubobject<URsPlus>("Part"); }\n};\n',
+            base='RsMid')
+    print('ok  CompReclass: CreateDefaultSubobject on an inherited component makes the override template a subclass, '
+          'archetyped on its CDO; a grandchild builds on it; a C++ subobject and a sibling class are refused')
+
+
 comp_tick()
 comp_tick_component()
 comp_tick_patch()
 comp_override_chain()
+comp_reclass()
 
 
 def ich_game_between():
