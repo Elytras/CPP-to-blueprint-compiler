@@ -782,6 +782,7 @@ the `UKismetStringLibrary` nodes, and text functions the `UKismetTextLibrary` no
 | <a id="string-literals.label-ready"></a>`Label = "Ready";` | A literal where an FString, FName or FText is wanted is a constant of that type, like a value typed on a pin. No conversion node runs. | Yes |
 | <a id="string-literals.fname-named-plain-name"></a>`FName Named = "plain name";`, `FText Literal = "plain text";` | The same as a default. | Yes |
 | <a id="string-literals.fstring"></a>`FString()`, `FName()`, `FText()` | The empty string, None and the empty text. | Yes |
+| <a id="string-literals.fname-blank"></a>`FName Blank = "";`, `Find("")`, `N == ""` | An empty literal where an FName is wanted is None, the same as `FName()`: as a default, an array element, an argument, a local and a comparison operand. The package holds no empty name. | Yes |
 | <a id="string-literals.fname-umlaut-gr-e"></a>`FName Umlaut = "Größe";` | Non-ASCII text is written as UTF-16 and reads back exactly as written, in code and in defaults. It is the same FName you get by converting the string at run time. | Yes |
 | <a id="string-literals.fstring-wide-l-wide"></a>`FString Wide = L"wide";` | An `L`, `u` or `U` literal is a Unicode string constant. | Yes |
 
@@ -1033,7 +1034,8 @@ constants, not a Blueprint type.
 | <a id="mod-enums-ue.enum-class-eo-uint8-a"></a>`enum class EO : uint8 { A = 255 };` `UE_ENUM(EO);` | Refused (`A is out of range`): `_MAX` needs the next value, so a uint8 enum's largest value is 254. | Refused |
 | <a id="mod-enums-ue.enum-class-egear-uint8-low"></a>`enum class EGear : uint8 { Low, High, EGear_MAX };` | The UE C++ idiom: a declared `EGear_MAX` one past the largest value is the closing `_MAX` itself, not a second entry. Any other value for it is refused. | Yes |
 | <a id="mod-enums-ue.ue-enum-emissing"></a>`UE_ENUM(EMissing);` | Refused (`names no enum with enumerators`). | Refused |
-| <a id="mod-enums-ue.ue-enum-edialogrestriction"></a>`UE_ENUM(EDialogRestriction);` for a mod enum named like a game or engine enum, in any namespace | Refused (`/Script/FSD already has an enum EDialogRestriction`). The engine keeps every enumerator's name, `EDialogRestriction::None`, in one global table where the first enum loaded wins, so lookups by name would answer with the game's. Rename it. Two mods' enums of one name clash the same way, which the compiler cannot see; give each mod's enums names of their own. | Refused |
+| <a id="mod-enums-ue.enum-native-name"></a>`enum class EModuleType : uint8 { None_, Transformer, Carver };` `UE_ENUM(EModuleType);`, a mod enum named like a game or engine enum, in any namespace | Compiles, and the mod's own name means its own enum, bare inside its namespace too. The engine keeps every enumerator's FName in one global table, keyed by that name alone, where the first enum loaded keeps it (`UEnum::AddNamesToMasterList`). A mod enum's FNames are `EModuleType::Transformer` and the like; the engine's `EModuleType` is a plain enum, whose names are bare (`EPMT_General`), so none is shared. | Yes |
+| <a id="mod-enums-ue.ue-enum-edialogrestriction"></a>`enum class EDialogRestriction : uint8 { None, Quiet };` `UE_ENUM(EDialogRestriction);`, where FSD's `enum class EDialogRestriction` registers `EDialogRestriction::None` too | Compiles with `warning: UE_ENUM(<Enum>): /Script/FSD has an enum EDialogRestriction too, ...`, naming the enumerators both register (here `None` and `EDialogRestriction_MAX`): the first enum loaded keeps those, so a lookup by name may answer with the other's. A native counts as plain where no property of it is an `EnumProperty` and no enumerator is `MAX` or `<Name>_MAX`, since Dumper-7's dump strips the prefix. Rename the enum or the enumerators. Two mods' enums of one name clash the same way, which the compiler cannot see; give each mod's enums names of their own. | Warns |
 | <a id="mod-enums-ue.ue-enum-in-esystems-game"></a>`UE_ENUM_IN(ESystems, "/Game/_MyMods/Shared");` | For an enum in a header several mods include. Only the source whose `UE_MOD_PACKAGE` is exactly that path cooks it; every other mod imports it from there. `UE_STRUCT_IN` does the same for structs: [Structs](#structs). | Yes |
 | <a id="mod-enums-ue.elocal-l"></a>`ELocal L;` where `ELocal` is `: int32`, `: int64` or of no fixed type, with no `UE_ENUM`, or declared in a header no mod owns | Refused (`unimplemented property L: ELocal`). The enum's constants still fold to numbers, `(int32)ELocal::B`, but it is not a Blueprint type. Add `UE_ENUM`. | Refused |
 | <a id="mod-enums-ue.enum-kcap-1000-kfar-5000000000"></a>`enum { kCap = 1000, kFar = 5000000000 };` | Constants of an enum with no fixed type are int-sized, or int64 when a value needs it, as C++ makes them. They fold to their values. | Yes |
@@ -2004,10 +2006,9 @@ int32 CountPasses(int32 N) {
 
 Notes:
 
-- In a function that makes a latent call, a local without an initializer keeps what the previous call left in it;
-  see [Latent calls](#latent-calls).
-- A `static` local is kept per object in a function that makes a latent call and is refused elsewhere; see
-  [Latent calls](#latent-calls).
+- In a function that runs in the ubergraph (one that makes a latent call or keeps a `static` local), a local without
+  an initializer keeps what the previous call left in it; see [Latent calls](#latent-calls).
+- A `static` local is kept per object, and its function runs in the ubergraph; see [Static locals](#static-locals).
 
 ### Names and scope
 
@@ -2585,7 +2586,7 @@ the body, as for an inline function.
 | <a id="lambdas.auto-a-auto-b-return"></a>`[](auto A, auto B) { return A + B; }` | A generic lambda expands as the specialization each call names. | Yes |
 | <a id="lambdas.a-lambda-calling-or-capturing"></a>A lambda calling, or capturing, another lambda | Each is expanded where its call is written. A mutable one cannot be captured by value. | Yes |
 | <a id="lambdas.ukismetsystemlibrary-delay-0-5f"></a>`UKismetSystemLibrary::Delay(0.5f);` in the body | The function that calls it becomes latent, and a snapshot lives in the frame across the wait. | Yes |
-| <a id="lambdas.static-int32-n-100"></a>`static int32 N = 100;` in the body | One for the lambda, shared by every call of it, initialised once, as in C++. It is a local of the method's ubergraph frame, as any function-local static is, so it keeps its value only in a method that waits; in one that does not, it is refused: "static N lives in the ubergraph's frame ... make N a member". | Yes |
+| <a id="lambdas.static-int32-n-100"></a>`static int32 N = 100;` in the body | One for the lambda, shared by every call of it, initialised once, as in C++. It is a local of the method's ubergraph frame, as any function-local static is, so the method runs in the ubergraph; one that returns a value is refused: "static N lives in the ubergraph's frame, where its function then runs: ...". | Yes |
 | <a id="lambdas.fact-fact-n-1"></a>A lambda calling itself (`Fact(Fact, N - 1)`) | Refused: "calls itself ... write a method". | Refused |
 | <a id="lambdas.auto-l2-l"></a>`auto L2 = L;` or `Use(L)` by value of a `mutable` lambda, `[*this]` | Refused: copying it would fork its state ("bind a reference"), and a Blueprint cannot copy its object. | Refused |
 | <a id="lambdas.int32-a"></a>A lambda returned from a function, kept in a container or struct, passed to a function that is not expanded, `+[](int32 A) {}`, `L.operator()(X)` | Refused, each with its own message: a lambda is a body to expand at a call, not a value that outlives its function. Write an inline method, or pass `{this, &C::F}` as a delegate. | Refused |
@@ -5744,8 +5745,9 @@ Notes:
 A latent call finishes later: `Delay`, `RetriggerableDelay`, the async loads, and every engine or game function with
 an `FLatentActionInfo` parameter. A method that makes one moves into the class's event graph, the ubergraph named
 `ExecuteUbergraph_<Class>`, as an editor event with a Delay node does. Its locals and parameters live in that graph's
-frame, one per object. The rule to remember: a method that waits returns `void`, takes no non-const reference parameters
-and is not `static`, and its caller carries on as soon as it reaches its first wait.
+frame, one per object. A method with a `static` local moves there too, waiting or not; see
+[Static locals](#static-locals). The rule to remember: a method that waits returns `void`, takes no non-const
+reference parameters and is not `static`, and its caller carries on as soon as it reaches its first wait.
 [examples/WaitForPlayer.cpp](examples/WaitForPlayer.cpp) waits in a loop until the player exists.
 
 ### Waiting with Delay
@@ -5934,7 +5936,9 @@ Notes:
 |---|---|---|
 | <a id="static-locals.static-int32-count-stage-10"></a>`static int32 Count = Stage + 10;` in a method that waits | The static lives in the object's frame. Its initializer runs on that object's first call only, and the value is kept after that: once per object, not once per program as in C++. A plain local of the same name elsewhere in the method is a separate variable and does not reset it. | Yes |
 | <a id="static-locals.static-int32-seen"></a>`static int32 Seen;` | Starts at zero on the object's first call and keeps its value across calls and loop rounds. A loop around it does not reset it, as it would a plain local. | Yes |
-| <a id="static-locals.static-int32-count-n"></a>`static int32 Count = N;` in a method that never waits | Refused: "static Count lives in the ubergraph's frame". Only the frame of a method that waits outlives a call. Make `Count` a member. | Refused |
+| <a id="static-locals.static-int32-count-n"></a>`static int32 Count = N;` in a method that never waits | The method runs in the ubergraph all the same, as an editor event does whether or not it waits, so the static is kept per object as in one that waits. Its plain locals without an initializer then keep their value between calls too. | Yes |
+| <a id="static-locals.int32-next-static-int32-count"></a>`int32 Next() { static int32 Count = 0; return ++Count; }` | Refused: "static Count lives in the ubergraph's frame, where its function then runs: a function that resumes later returns nothing and takes no non-const reference parameters". A function in the ubergraph has a waiting one's limits. Make `Count` a member. | Refused |
+| <a id="static-locals.bpdecomp-kept-state"></a>A DoOnce or Gate in an event graph, or a static like `Seen`, read back by bpdecomp | The flag lives in the ubergraph's frame, one per object, and the event reads it before it writes it. bpdecomp writes each such frame variable as a `static` of the event (`// kept between calls`), which keeps the event in the ubergraph even where it does not wait, as the editor's event runs there. A frame variable the event writes before reading stays a plain local, one several events use is a member, and an event that returns a value or writes through a parameter keeps its state in members. | Yes |
 | <a id="static-locals.static-int32-count-0"></a>`static int32 Count = 0;` in an inline helper | Refused: "each expansion would keep its own", unlike C++'s single static. | Refused |
 | <a id="static-locals.static-constexpr-int32-kfive-5"></a>`static constexpr int32 kFive = 5;` | A static that holds a constant nothing writes is replaced by that constant. It needs no frame, so it works in any method, waiting or not. | Yes |
 
@@ -6628,7 +6632,7 @@ listed here is refused with "unimplemented intrinsic".
 | `SpawnActor<T>(Class, Transform)` | Spawn Actor from Class. The new actor's construction script and BeginPlay run inside the call. | [Creating objects](#creating-objects) |
 | `SpawnActorDeferred<T>(Class, Transform)` | Spawn Actor with Expose on Spawn pins: set its variables, then call FinishSpawning. | [Creating objects](#creating-objects) |
 | `static inline const` and `static constexpr` members | An inline class variable: no property and no default, each use is its initializer. A static that is not `const` is refused. | [Constants](#constants) |
-| `static` local | In a function that waits, kept in the object's frame and initialized on that object's first call. Refused in a function that never waits and in an inline helper; a `static constexpr` local works anywhere. | [Latent calls](#latent-calls) |
+| `static` local | Kept in the object's frame and initialized on that object's first call; its function runs in the ubergraph. Refused in a function that returns a value and in an inline helper; a `static constexpr` local works anywhere. | [Latent calls](#latent-calls) |
 | `static` member function | Runs on the class default object. The statics of a function library can be called from other mods. | [Functions](#functions) |
 | `static_cast<T *>(Obj)` | No node: the reference passes through unchecked. Use `Cast<T>` when the object may not be a T. | [Types](#types) |
 | String `+`, `FString("Kills: ") + Count` | Append: each operand becomes a string, and the result converts to the destination type. | [Strings and text](#strings-and-text) |
@@ -6896,8 +6900,6 @@ and where the feature is described. In each group, the messages you are most lik
 - `UE_ENUM(<Enum>): <Enumerator> is out of range (the largest value is _MAX's)`: the cooked enum adds `<Enum>_MAX`
   one past the largest value, and that would not fit, as with `A = 255` in a uint8 enum. Fix: keep every value at most
   254 in a uint8 enum, and one below the type's maximum in an int32 or int64 enum. See [Enums](#enums).
-- `UE_ENUM(<Enum>): <Package> already has an enum <Name>, whose enumerator names (<Name>::...) the engine keeps in one
-  global table; rename it`: a mod enum named like a game or engine enum. Fix: rename it. See [Enums](#enums).
 - `UE_ENUM(<Enum>): <Enum>_MAX is the sentinel the engine adds, one past the largest value; leave it out or give it
   that value`: the enum declares its own `_MAX` with another value, as in `{ A, B, EGear_MAX = 7 }`. Fix: drop the
   explicit value, or the enumerator. See [Enums](#enums).
@@ -7812,11 +7814,11 @@ so the retail game prints nothing. See [Strings and text](#strings-and-text) and
   variable and another path reaches without one, as in `if (Stop) UE_AWAIT(T->OnSuccess); UE_AWAIT(T->OnFail);`, or
   in a loop that can skip its await (`continue` before it). Fix: await the variable on every path before this await
   or on none, or assign it again on each path. See [Waiting on events](#waiting-on-events).
-- `<Class>::<Function>: static <Local> lives in the ubergraph's frame, which only a function that makes a latent call
-  runs in; make <Local> a member`: a `static` local that the function changes, as in
-  `static int32 Count = 0; ++Count;`, in a method that makes no latent call. Fix: make it a member of the class. A
-  `static constexpr` constant works anywhere, and a static local is allowed in a function that makes a latent call,
-  where each object keeps its own. See [Latent calls](#latent-calls).
+- `<Class>::<Function>: static <Local> lives in the ubergraph's frame, where its function then runs: a function that
+  resumes later returns nothing and takes no non-const reference parameters`: a `static` local that the function
+  changes, as in `static int32 Count = 0; ++Count;`, in a method that returns a value, takes a non-const reference or is
+  `static`. Fix: make it a member of the class. A `static constexpr` constant works anywhere. See
+  [Static locals](#static-locals).
 - `warning: <Class>::<Function>: modifying reference parameter <Parm> of an RPC reaches the caller only when the call
   runs locally; take it by value or const&`: an RPC writes through a `T&` parameter, as in
   `UE_SERVER void ServerBump(int32 &Count) { Count += 1; }`. The remote side gets a copy. The build goes on. Fix: take

@@ -754,15 +754,78 @@ class ClassEmit:
         return out
 
     def frame_vars_reached(s, entry, split):
+        """(every frame variable the event starting at entry touches, those it may read before writing them)."""
         g = F.Graph(s.ug_stmts, entry, split)
-        names = set()
+        probe = B.Body(s.cx, s.cx.ubergraph, s.ug_stmts, entry, {}, split)
+        names, rw = set(), {}
         for k, (kind, pay, _) in g.nodes.items():
             if pay is None: continue
             for x in B.walk(pay):
                 if x.op in (0x00, 0x48, 0x64):
                     nm, owner = B.var_name(x)
                     if owner and owner - 1 == s.cx.ubergraph: names.add(nm)
-        return names
+            rw[k] = s.frame_rw(probe, pay)
+        # Then the variables live at the entry: backward liveness to a fixpoint. A DoOnce's or a Gate's flag is read
+        # first and written after, so it is live; a call's return value is written first, so it is not. A latent
+        # call's resume edge is left out: the code after the call runs first, and the resumed part is a method that
+        # waits, whose locals are kept anyway.
+        live = {k: set() for k in g.nodes}
+        changed = True
+        while changed:
+            changed = False
+            for k, (kind, pay, succs) in g.nodes.items():
+                if k not in rw: continue
+                use, df = rw[k]
+                if kind == 'latent': succs = succs[:1]
+                out = set().union(*(live[x] for x in succs)) if succs else set()
+                new = use | (out - df)
+                if new != live[k]: live[k] = new; changed = True
+        return names, live[g.entry], set().union(*(df for _, df in rw.values()))
+
+    def frame_rw(s, body, root):
+        """(frame variables one flow node reads, those it writes). A Let's target and a call's out argument are
+        written, not read; a container a call changes in place is read too (Array_Add keeps what it held). A Let into
+        one member of a struct counts as writing all of it, as a Make Struct node does."""
+        use, df = set(), set()
+        def frame(x):
+            nm, owner = B.var_name(x)
+            return nm if owner and owner - 1 == s.cx.ubergraph else None
+        def visit(x, obj=None):
+            if x.op in (0x00, 0x48):
+                n = frame(x)
+                if n: use.add(n)
+                return
+            dst = x.kids[0] if x.op in B.LETS | {0x31, 0x39, 0x3B, 0x61} and x.kids else None
+            while dst is not None and dst.op == 0x42: dst = dst.kids[0]     # StructMemberContext: the struct
+            if dst is not None and dst.op in (0x00, 0x48):
+                for k in x.kids[1:]: visit(k)
+                n = frame(dst)
+                if n: df.add(n)
+                return
+            if x.op == 0x64:
+                for k in x.kids: visit(k)
+                n = frame(x)
+                if n: df.add(n)
+                return
+            if x.op in (0x19, 0x1A) and len(x.kids) > 1 and x.kids[1].op in B.CALLS:
+                visit(x.kids[0])
+                visit(x.kids[1], x.kids[0])
+                return
+            if x.op in B.CALLS:
+                try: info = s.cx.callee(body, x, obj)
+                except Exception: info = None          # unknown: every argument counts as read
+                outs = []
+                for j, a in enumerate(k for k in x.kids if k.op != 0x16):
+                    if info and j in info.out and a.op in (0x00, 0x48) and not (info.container and j <= 1):
+                        outs.append(a)
+                    else: visit(a)
+                for a in outs:
+                    n = frame(a)
+                    if n: df.add(n)
+                return
+            for k in x.kids: visit(k)
+        visit(root)
+        return use, df
 
     def functions(s, funcs, ug, dispatchers):
         pkg = s.pkg
@@ -773,11 +836,25 @@ class ClassEmit:
             if ug is not None:
                 ev = s.event_entry(i, ug)
                 if ev: events[i] = ev
-        reach = {i: s.frame_vars_reached(ev[0], split) for i, ev in events.items()}
+        reach, live, written = {}, {}, set()
+        for i, ev in events.items():
+            reach[i], live[i], df = s.frame_vars_reached(ev[0], split)
+            live[i] -= set(ev[1])               # a parameter's copy is written before the entry
+            written |= df
         count = defaultdict(int)
         for i, names in reach.items():
             for n in names: count[n] += 1
         shared = {n for n, c in count.items() if c > 1}
+        # The ubergraph's frame is one per object and outlives the call, so a variable an event reads before writing
+        # (a DoOnce's or a Gate's flag) keeps its value between calls. It is a static of the event: AssetGen keeps a
+        # static in the ubergraph's frame and runs its method there, as the editor runs the event. One nothing writes
+        # holds its default every call (a Select's pin), and a method that returns a value or writes through a
+        # parameter cannot run in the ubergraph, so its state is a member.
+        kept = {}
+        for i in events:
+            kept[i] = (live[i] & written) - shared
+            if any(p.flags & (CPF_ReturnParm | CPF_OutParm) and not p.flags & CPF_ConstParm for p in pkg.struct(i).props):
+                shared |= kept.pop(i)
         s.shared_frame = shared
         for n in sorted(shared):
             p = s.cx.frame_props[n]
@@ -787,7 +864,7 @@ class ClassEmit:
             e = pkg.exports[i]
             st = pkg.struct(i)
             if i in events:
-                s.event_method(i, st, events[i], split, reach[i], shared)
+                s.event_method(i, st, events[i], split, reach[i], shared, kept.get(i, ()))
             else:
                 s.plain_method(i, st)
 
@@ -860,12 +937,14 @@ class ClassEmit:
         lines = s.body_text(body, retname, rettype, body.props) if stmts else []
         s.methods.append((access, pre + decl + post + ';', lines, decl, post))
 
-    def event_method(s, i, st, ev, split, reached, shared):
+    def event_method(s, i, st, ev, split, reached, shared, kept):
         entry, copies = ev
         s.mark_function_name(i)
         decl, retname, rettype = signature(s.run, s.a, i, st)
         access, pre, post = s.flags_decl(st, decl)
-        frame, first = {}, []
+        frame = {fv: ident(fv) for fv in kept}
+        first = ['    static %s %s;   // kept between calls' % (s.run.types.of(s.pkg, s.cx.frame_props[fv], s.a), ident(fv))
+                 for fv in sorted(kept)]
         for fv, param in copies.items():
             pid = 'WorldContextObject' if param == '__WorldContext' else ident(param)
             if fv in shared: first.append('    %s = %s;' % (ident(fv), pid))

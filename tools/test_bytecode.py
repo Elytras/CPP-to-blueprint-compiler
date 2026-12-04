@@ -3923,6 +3923,30 @@ def soft_path_values():
     print('ok  a SoftObjectPath default is written in its own form (name, then sub-path), and a PerPlatform value as bCooked + Default')
 
 
+def empty_name():
+    """An empty literal where an FName is wanted is None, wherever it stands: FName("") is NAME_None in the engine,
+    and a package that holds an empty name loads it as a name that is neither (EMM's asset manager then skips the
+    package). So each use compares equal to FName(), and the name table holds no empty entry."""
+    import struct
+    base = asset('EmptyName')
+    names = dumpexp.load(base)[3]
+    proves('string-literals.fname-blank')
+    assert '' not in names and 'None' in names, names
+    for fn in ('ArgIsNone', 'LocalIsNone', 'ElementIsNone', 'AssignedIsNone'):
+        check('EmptyName', fn, lambda: True, [dict()])
+    check('EmptyName', 'EqualsEmpty', lambda N: N.lower() == 'none', [dict(N=n) for n in ('None', 'none', 'Ore')])
+    check('EmptyName', 'Pick', lambda bEmpty: 'None' if bEmpty else 'Ore', [dict(bEmpty=b) for b in (True, False)])
+    # The defaults: `Blank = ""` is the None every FName starts as, so the CDO writes nothing for it, and the array's
+    # first element is the name None.
+    cdo = dump('dumptags.py', base, exports_of(base).index('Default__EmptyName_C'))
+    assert 'Blank [0]' not in cdo and 'Ore [0] NameProperty size=8: Ore' in cdo, cdo
+    raw = bytes.fromhex(re.search(r'Parts \[0\] ArrayProperty size=20 inner=NameProperty: ([0-9a-f]+)', cdo).group(1))
+    count, first, _, second, _ = struct.unpack('<5i', raw)
+    assert (count, names[first], names[second]) == (2, 'None', 'Ore'), (count, names[first], names[second])
+    print('ok  EmptyName: an empty FName literal is None as a default, an element, an argument, a local, an operand '
+          'and a return, and the package holds no empty name')
+
+
 def string_behaviour():
     import runscript
     check('StringTest', 'MakeKey', lambda Prefix, Index: Prefix + '_' + str(Index),
@@ -4227,6 +4251,7 @@ types_defaults()
 native_struct_values()
 soft_path_values()
 string_behaviour()
+empty_name()
 struct_behaviour()
 check('StructTest', 'MakeNative', lambda D: D + 0.5, [dict(D=d) for d in (0.0, 4.0)])
 pointer_behaviour()
@@ -7445,8 +7470,9 @@ def latent_links():
 
 def static_locals():
     """A static local lives in the ubergraph's frame, one per object: its initializer runs on the object's first call
-    only, and one with none starts at the frame's zero, which a loop round it does not reset. Anywhere else it is
-    refused, an inline function's too; a static constant needs no frame (LatentTest.Plain, in latent_runs)."""
+    only, and one with none starts at the frame's zero, which a loop round it does not reset. A method that keeps one
+    runs in the ubergraph whether or not it waits; one that returns a value cannot, and an inline function's static is
+    refused; a static constant needs no frame (LatentTest.Plain, in latent_runs)."""
     vm = VM(asset('LatentTest'), {'Delay': latent_call})
     for stage, want in ((4, 1502), (50, 1604)):          # Count = 4 + 10 once, then kept; Seen counts every round
         vm.self.vars['Stage'] = stage
@@ -7459,12 +7485,78 @@ def static_locals():
     vm.fire()
     proves('static-locals.static-int32-count-stage-10')
     assert other.vars['Calls'] == 1802 and vm.self.vars['Calls'] == 1604, (other.vars, vm.self.vars)
-    proves('static-locals.static-int32-count-n')
-    refused('StaticPlain', '  int32 N;\n  void F() { static int32 Count = N; ++Count; N = Count; }\n', 'lives in the ubergraph')
+    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/StaticPlain");\n'
+                             'class StaticPlain : public AActor {\npublic:\n  int32 N;\n'
+                             '  void F() { static int32 Count = N; ++Count; N = Count; }\n};\n', 'StaticPlain')
+    try:
+        vm = VM(os.path.join(out, 'StaticPlain'), N=5)
+        for _ in range(3): vm.call('F')                  # Count = 5 once, then 6, 7, 8
+        other = vm.new(N=40)
+        vm.call('F', on=other)
+        proves('static-locals.static-int32-count-n')
+        assert 'ExecuteUbergraph_StaticPlain' in vm.exports, vm.exports
+        assert (vm.self.vars['N'], other.vars['N']) == (8, 41), (vm.self.vars, other.vars)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    proves('static-locals.int32-next-static-int32-count')
+    refused('StaticValue', '  int32 Next() { static int32 Count = 0; return ++Count; }\n',
+            "static Count lives in the ubergraph's frame, where its function then runs: a function that resumes later "
+            "returns nothing")
     proves('inline-functions.static-int32-count-0', 'static-locals.static-int32-count-0')
     refused('StaticInline', '  inline void Bump() { static int32 Count = 0; ++Count; }\n'
             '  void F() { Bump(); UKismetSystemLibrary::Delay(1.0f); }\n', 'each expansion would keep its own')
-    print('ok  LatentTest.Counted: a static is initialized once per object and kept in its frame; refused outside one')
+    print('ok  LatentTest.Counted / StaticPlain: a static is initialized once per object and kept in its frame, waiting '
+          'or not; refused in a function that returns a value')
+
+
+DO_ONCE_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/DoOnceKept");
+class DoOnceKept : public AActor {
+public:
+  int32 Hits;
+  int32 Ticks;
+  void Tick() {
+    static bool Done;              // a DoOnce's flag: the ubergraph's frame keeps it per object
+    ++Ticks;
+    if (!Done) { Done = true; ++Hits; }
+    UKismetSystemLibrary::Delay(0.5f);
+  }
+};
+'''
+
+
+def do_once_kept():
+    """A DoOnce's flag lives in the ubergraph's frame, which the event reads before it writes it. bpdecomp writes such a
+    variable as a static of the event, which keeps the event in the ubergraph even once it stops waiting, as an editor
+    event that never waits lives there (PRJ_GrenadeLauncher's ReceiveTick). A plain local would restart at zero on
+    every call of a method that does not wait."""
+    tmp, out, _ = compile_to(DO_ONCE_SRC, 'DoOnceKept')
+    dec = os.path.join(tmp, 'dec')
+    proc = subprocess.run([sys.executable, '-I', '-c',
+                           'import sys; sys.path.insert(0, %r); import bpdecomp_model; '
+                           'bpdecomp_model.Api.__init__.__defaults__ = (%r,); import bpdecomp_emit; bpdecomp_emit.main()'
+                           % (HERE, os.path.abspath(UEAPI)), os.path.join(tmp, 'FSD', 'Content'), dec,
+                           '--mod', '/Game/_ElytrasMods/DoOnceKept=DOK'], capture_output=True, text=True)
+    try:
+        body = os.path.join(dec, 'DOK', 'DoOnceKept.cpp')
+        text = open(body, encoding='utf-8-sig').read()
+        proves('static-locals.bpdecomp-kept-state')
+        assert re.search(r'\n    static bool \w*Done;   // kept between calls', text), (text, proc.stdout + proc.stderr)
+        # Then the event stops waiting, and its gate still holds: once per object, not once per call.
+        with open(body, 'w', encoding='utf-8') as f: f.write(re.sub(r'.*UKismetSystemLibrary::Delay\(.*\n', '', text))
+        again = os.path.join(tmp, 'again', 'FSD', 'Content', '_ElytrasMods', 'DoOnceKept')
+        os.makedirs(again)
+        proc = assetgen_compile([os.path.join(dec, 'DOK', 'DOK.cpp'), UEAPI, again])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        vm = VM(os.path.join(again, 'DoOnceKept'))
+        for _ in range(3): vm.call('Tick')
+        other = vm.new()
+        vm.call('Tick', on=other)
+        proves('static-locals.bpdecomp-kept-state')
+        assert 'ExecuteUbergraph_DoOnceKept' in vm.exports, vm.exports
+        assert (vm.self.vars['Ticks'], vm.self.vars['Hits'], other.vars['Hits']) == (3, 1, 1), (vm.self.vars, other.vars)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('ok  DoOnceKept: bpdecomp writes a DoOnce flag the ubergraph frame held as a static; the gate survives calls')
 
 
 def await_runs():
@@ -7842,6 +7934,7 @@ latent_flags()
 latent_runs()
 latent_links()
 static_locals()
+do_once_kept()
 await_runs()
 await_values()
 delegate_targets()
@@ -15710,14 +15803,54 @@ uds_local_init()
 print('ok  UdsLocalInit: a function with a UE_STRUCT local whose defaults are not zero is FUNC_HasDefaults, so the frame '
       'starts the local at the struct defaults')
 enum_max_dup()
-# An enumerator's FName is <Enum>::<Name>, kept in one global table where the first enum loaded wins
-# (UEnum::AddNamesToMasterList): a mod enum named like the game's is refused, and no two test mods share one.
-proves('mod-enums-ue.ue-enum-edialogrestriction')
-refused('EnumNativeClash', '  ClashNs::EDialogRestriction Mode = ClashNs::EDialogRestriction::SinglePlayerOnly;\n',
-        'UE_ENUM(ClashNs::EDialogRestriction): /Script/FSD already has an enum EDialogRestriction',
-        top='namespace ClashNs {\nenum class EDialogRestriction : uint8 { None, SinglePlayerOnly };\nUE_ENUM(EDialogRestriction);\n}\n')
+
+
+def enum_native_name():
+    """An enumerator's FName goes in one global table keyed by that name alone, where the first enum loaded keeps it
+    (UEnum::AddNamesToMasterList, Enum.cpp 261). A mod enum named like a native one compiles: it registers
+    <Enum>::<Name>, and collides only with what the native registers the same, which a plain (Regular) native's bare
+    names, EPMT_General, never are. A real collision warns, naming the enumerators."""
+    import tempfile
+
+    def compiled(tmp, mod, top, body):
+        src = os.path.join(tmp, mod + '.cpp')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s'
+                    'class %s : public AActor {\npublic:\n%s};\n}\n' % (mod, top, mod, body))
+        out = os.path.join(tmp, mod, 'FSD', 'Content', '_ElytrasMods', mod)     # staged, for keeps_invariants
+        os.makedirs(out)
+        proc = assetgen_compile([src, UEAPI, out])
+        assert proc.returncode == 0, (mod, proc.stdout + proc.stderr)
+        return proc.stdout, os.path.join(out, 'ClashNs', mod)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Engine's EModuleType is Regular (EPMT_General ... EPMT_MAX): EEE's EModuleType shares no FName with it. The
+        # bare name inside the enum's namespace is the mod's own.
+        proves('mod-enums-ue.enum-native-name')
+        out, base = compiled(tmp, 'EnumNativeName', 'namespace ClashNs {\nenum class EModuleType : uint8 { None_, '
+                             'Transformer, Carver };\nUE_ENUM(EModuleType);\n',
+                             '  EModuleType Kind = EModuleType::Carver;\n')
+        assert 'warning:' not in out, out
+        imports = [(i['class_package'], i['class_name'], i['name']) for i in invariants.Package(base).imports]
+        assert ('/Script/Engine', 'UserDefinedEnum', 'EModuleType') in imports, imports
+        assert ('/Script/CoreUObject', 'Enum', 'EModuleType') not in imports, imports
+        keeps_invariants(base)
+        # FSD's EDialogRestriction is an enum class: EDialogRestriction::None is its FName as it would be the mod's.
+        proves('mod-enums-ue.ue-enum-edialogrestriction')
+        out, base = compiled(tmp, 'EnumNativeClash', 'namespace ClashNs {\nenum class EDialogRestriction : uint8 { None, '
+                             'Quiet };\nUE_ENUM(EDialogRestriction);\n',
+                             '  EDialogRestriction Mode = EDialogRestriction::Quiet;\n')
+        warned = [l for l in out.splitlines() if 'warning: UE_ENUM(ClashNs::EDialogRestriction): /Script/FSD has an '
+                  'enum EDialogRestriction too' in l]
+        assert len(warned) == 1 and 'EDialogRestriction::None, EDialogRestriction::EDialogRestriction_MAX may' \
+            in warned[0], out
+        keeps_invariants(base)
+
+
+enum_native_name()
 enum_names_across_mods()
-print('ok  enumerator names: a UE_ENUM named like a game enum is refused; no two test mods cook one name')
+print('ok  enumerator names: a UE_ENUM named like a native enum compiles, warning where an enumerator FName collides; '
+      'no two test mods cook one name')
 
 
 # ---- REPL: replication and RPCs (invariant_rules/replication.py)
