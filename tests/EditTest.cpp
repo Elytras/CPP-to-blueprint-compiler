@@ -15,9 +15,10 @@ UE_ASSET_AT(UEnemyDescriptor, ED_Spider_Grunt, "/Game/Enemies/Spider/Grunt/ED_Sp
 UE_ASSET_AT(UEnemyDescriptor, ED_Spider_Exploder, "/Game/Enemies/Spider/Exploder/ED_Spider_Exploder");
 UE_ASSET_AT(UEnemyDescriptor, ED_AssetTest, "/Game/_ElytrasMods/AssetTest/ED_AssetTest");
 
-/* Replaced in place: VeteranClasses, SpawnSpread, and the bool, now false. Added: EnemySignificance. The array's new
-   element is an object the package did not import yet. */
-UE_ASSET_EDIT(ED_AssetTest) {.VeteranClasses = {&ED_Spider_Grunt, &ED_Spider_Exploder},
+/* Replaced in place: EnemyClass (a soft class, by its path), VeteranClasses, SpawnSpread, and the bool, now false.
+   Added: EnemySignificance. The array's new element is an object the package did not import yet. */
+UE_ASSET_EDIT(ED_AssetTest) {.EnemyClass = "/Game/Enemies/Spider/Exploder/ENE_Spider_Exploder.ENE_Spider_Exploder_C",
+                             .VeteranClasses = {&ED_Spider_Grunt, &ED_Spider_Exploder},
                              .EnemySignificance = EEnemySignificance::Critical,
                              .CreatureSize = ECreatureSize::Large,      // a uint32 enum member: its tag is the enumerator's name
                              .SpawnSpread = 800.0f, .CanBeUsedForConstantPressure = false};
