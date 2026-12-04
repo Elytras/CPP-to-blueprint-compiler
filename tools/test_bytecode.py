@@ -6459,10 +6459,17 @@ def edits():
     # ECreatureSize is `: uint32`, no enum a variable can be, but a native member of one is an edit: the same tag
     proves('editing-a-game.creaturesize-ecreaturesize-large')
     assert after['CreatureSize'] == 'EnumProperty size=8 enum=ECreatureSize: ECreatureSize::Large', after
-    for same in ('EnemyClass', 'IdealSpawnSize'):
-        assert after[same] == before[same], (same, before[same], after[same])
+    assert after['IdealSpawnSize'] == before['IdealSpawnSize'], (before, after)
     la, lb = dumpexp.load(a), dumpexp.load(b)
     assert lb[3][:len(la[3])] == la[3] and lb[4][:len(la[4])] == la[4], 'a name or an import moved'
+    # A soft class member: the tag the cooker writes for one (as the AssetTest original has it), an FSoftObjectPath of
+    # the new path's name, number 0, and an empty sub-path. The engine resolves it when the class is loaded.
+    proves('editing-a-game.enemyclass-game-a-bp-a')
+    assert after['EnemyClass'].startswith('SoftObjectProperty size=12: ') and \
+        before['EnemyClass'].startswith('SoftObjectProperty size=12: '), (before['EnemyClass'], after['EnemyClass'])
+    name, number, sub = struct.unpack('<iii', bytes.fromhex(after['EnemyClass'].split()[-1]))
+    assert (lb[3][name], number, sub) == ('/Game/Enemies/Spider/Exploder/ENE_Spider_Exploder.ENE_Spider_Exploder_C', 0, 0), \
+        (lb[3][name], number, sub)
     raw = bytes.fromhex(after['VeteranClasses'].split()[-1])
     vets = struct.unpack_from('<%di' % struct.unpack_from('<i', raw)[0], raw, 4)
     paths = [ref(b, v) for v in vets]
