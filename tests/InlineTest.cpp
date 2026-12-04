@@ -146,6 +146,14 @@ public:
     InlineTest *O = this;
     return AddRead(O->Calls, O);
   }
+  /* A cast that keeps the place, to the same type or from one object pointer to another, binds the place itself. */
+  int32 RefCast() { return AddRead((int32 &)Calls, this); }
+  inline void SetTo(AActor *&P, AActor *To) { P = To; }
+  void        RefCastObj() {
+    APawn *Pawn = nullptr;
+    SetTo((AActor *&)Pawn, this);
+    Pawn->K2_DestroyActor();
+  }
   /* Deeper under an object: O and the index are fixed at the call. */
   int32 RefDeep(int32 By) {
     InlineTest *O = this;
