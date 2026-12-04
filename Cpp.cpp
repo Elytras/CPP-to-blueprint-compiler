@@ -1193,7 +1193,10 @@ struct FRecord
     std::string Tail;                               // genueapi's UeClassTail: "<ScriptInherit flags> <ClassWithin> <ConfigName>"
     std::map<std::string, std::string> Replicated;  // UE_REPLICATED*: variable -> "Notify:Condition"
     std::set<std::string> Components;               // UE_COMPONENT: variables that are also SCS nodes
-    std::vector<std::string> Widgets;               // UE_WIDGET, in declaration order: variables that are also widgets of the tree, the first its root
+    /* `Comp = CreateDefaultSubobject<T>("Comp");` on a component a Blueprint ancestor declares: Comp -> (T as clang
+       spells it, the member's declaration id). Its override template is a T (TakeSubobjectInits, Generate). */
+    std::map<std::string, std::pair<std::string, std::string>> Reclassed;
+    std::vector<std::string> Widgets;              // UE_WIDGET, in declaration order: variables that are also widgets of the tree, the first its root
     std::vector<std::pair<std::string, std::string>> Animations;   // UE_ANIMATION: its variable -> its length as written, or ""
     std::string Skeleton;                           // UE_SKELETON: an Anim Blueprint's target skeleton, by path
     /* genueapi's `<X>__UeName`: the engine's name of a member or function Dumper-7 had to respell (`Name_0` is
@@ -4564,10 +4567,21 @@ static void TakeSubobjectInits(FRecord& R)
             for (size_t I = 0; I < In.size();)
             {
                 const Json *Lhs = nullptr, *Rhs = nullptr, *Through = nullptr;
-                const bool bOwn = DefaultAssignment(In[I], Lhs, Rhs, Through) && !Through
-                                  && std::any_of(R.Fields.begin(), R.Fields.end(), [&](const Json* F) {
-                                         return F->value("id", std::string()) == Lhs->value("referencedMemberDecl", std::string()); });
-                if (bOwn && Created(Rhs, Name(*Lhs))) In.erase(In.begin() + I);
+                const bool bAssign = DefaultAssignment(In[I], Lhs, Rhs, Through) && !Through;
+                const std::string Id = bAssign ? Lhs->value("referencedMemberDecl", std::string()) : std::string();
+                const bool bOwn = bAssign && std::any_of(R.Fields.begin(), R.Fields.end(), [&](const Json* F) {
+                                                 return F->value("id", std::string()) == Id; });
+                /* On an inherited member it re-classes the ancestor's component instead; Generate checks the rest. */
+                if (bAssign && !bOwn && Created(Rhs, Name(*Lhs)))
+                {
+                    R.Components.erase(Name(*Lhs));
+                    std::string T = TypeOf(*Strip(Rhs));
+                    T = StripTypeKeywords(T.substr(0, T.find('*')));
+                    while (!T.empty() && T.back() == ' ') T.pop_back();
+                    R.Reclassed[Name(*Lhs)] = { T, Id };
+                    In.erase(In.begin() + I);
+                }
+                else if (bOwn && Created(Rhs, Name(*Lhs))) In.erase(In.begin() + I);
                 else ++I;
             }
         });
@@ -25103,7 +25117,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
        InheritableComponentHandler holds a template of it (UeIchRecords); a mod class (cooked here, or a UE_COOKED or
        another mod's one read off its header) where its UE_DEFAULTS reach through it, or instance an object under it. */
     auto OverridesComponent = [&](const FRecord& A, const FRecord& Owner, const std::string& Comp) {
-        if (A.IchRecords.count(Lower(UeNameOf(&Owner, Comp)))) return true;
+        if (A.IchRecords.count(Lower(UeNameOf(&Owner, Comp))) || A.Reclassed.count(Comp)) return true;
         const Json* Body = nullptr;
         if (A.Defaults && !A.bIsPatch) ForEach(*A.Defaults, [&](const Json& C) { if (Kind(C) == "CompoundStmt") Body = &C; });
         bool bHit = false;
@@ -25133,13 +25147,54 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
             }
         return false;
     };
+    /* The class Owner's component Comp has in the classes from From up to Owner: the nearest one's re-class, else the
+       class Owner declares it with. */
+    auto ClassAbove = [&](const FRecord* From, const FRecord& Owner, const std::string& Comp) -> const FRecord* {
+        for (const FRecord* A = From; A && A != &Owner; A = A->Base.empty() ? nullptr : Find(A->Base))
+            if (auto It = A->Reclassed.find(Comp); It != A->Reclassed.end()) return Find(It->second.first);
+        return ComponentClassOf(Owner, Comp);
+    };
+    /* `Comp = CreateDefaultSubobject<T>("Comp");` on a Blueprint ancestor's component: this class's override record holds
+       a T, and the engine makes the component a copy of the record's template, of its class (SCS_Node.cpp 85-90, the
+       template StaticDuplicateObject'd), on every machine, since each builds the actor from its class. The variable
+       takes it for being a kind of the member's class (159-175). A C++ parent's default subobject is another export
+       the loader matches by exact class (FLinkerLoad::CreateExport), so that one keeps its class. */
+    for (const auto& [Comp, Spec] : R.Reclassed)
+    {
+        const std::string Where = R.CppName + "::" + Comp;
+        const auto Own = FieldOwner.find(Spec.second);
+        const FRecord* DR = Own == FieldOwner.end() ? nullptr : Find(Own->second);
+        if (!DR) { *Err = Where + ": cannot tell which class declares " + Comp; return false; }
+        const bool bBlueprint = !DR->IsNative() || (DR->UeName.size() > 2 && DR->UeName.compare(DR->UeName.size() - 2, 2, "_C") == 0);
+        if (!bBlueprint)
+        { *Err = Where + ": " + Comp + " is a default subobject of the C++ class " + DR->UeName + ", which keeps its class; "
+                 "CreateDefaultSubobject re-classes a component a Blueprint parent declares"; return false; }
+        if (DR->IsNative() && !DR->KnowsScsNode(Comp))
+        { *Err = Where + ": " + Comp + " is a component of the Blueprint " + DR->UeName + ", and its header does not say which "
+                 "SCS node it is - re-dump the game with the Dumper-7 fork (ScsNode=) and regenerate UeApi"; return false; }
+        const FRecord* Above = ClassAbove(Find(R.Base), *DR, Comp);
+        const FRecord* NR = Find(Spec.first);
+        const FRecord* A = NR;
+        while (A && A != Above) A = A->Base.empty() ? nullptr : Find(A->Base);
+        if (!NR || !Above || !A)
+        { *Err = Where + ": CreateDefaultSubobject<" + Spec.first + "> re-classes " + Comp + ", which is a "
+                 + (Above ? Above->CppName : std::string("component")) + " above, to a subclass of that; " + Spec.first
+                 + " is none"; return false; }
+        for (const FInstSpec& S : Insts)
+            if (S.Outer == FInstSpec::InheritedComponent && S.Component == Comp)
+            { *Err = S.Where + ": UE_INSTANCED under " + Comp + ", which this class re-classes, is not supported; instance "
+                     "the object in " + NR->CppName + "'s own defaults"; return false; }
+        ComponentOverrides[Comp].Owner = DR;
+    }
     for (const auto& Entry : ComponentOverrides)
     {
         /* The parent's own archetype, imported as a subobject of its class, is the record's template:
            the tags this class writes on top of it are exactly the overridden values. */
         const FRecord& Owner = *Entry.second.Owner;
         if (StaleBetween(Owner, Entry.first)) return false;
-        const FRecord* CR = ComponentClassOf(Owner, Entry.first);
+        const FRecord* Above = ClassAbove(Find(R.Base), Owner, Entry.first);
+        const auto Mine = R.Reclassed.find(Entry.first);
+        const FRecord* CR = Mine != R.Reclassed.end() ? Find(Mine->second.first) : Above;
         if (!CR) { *Err = R.CppName + "::UE_DEFAULTS: cannot resolve the class of " + Entry.first; return false; }
 
         const std::string OwnerPkg = PackageOf(Owner), OwnerCls = ClassOf(Owner);
@@ -25160,9 +25215,13 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         FIndex ArchetypeClass = OwnerClass;
         for (const FRecord* A = Find(R.Base); A && A != &Owner; A = A->Base.empty() ? nullptr : Find(A->Base))
             if (OverridesComponent(*A, Owner, Entry.first)) { ArchetypeClass = BP.EngineClass(PackageOf(*A), ClassOf(*A)); break; }
+        /* Re-classed here, no template above is a CR, and GetArchetype takes only one that IsA its class (FindObjectWithOuter
+           with the class, UObjectArchetype.cpp 88-108): its archetype is CR's default object, so it starts from CR's
+           defaults, and what the classes above set on the component is not carried. */
+        const bool bReclassed = CR != Above;
         BP.AddComponentOverride(VarName, BP.EngineClass(PackageOf(*CR), ClassOf(*CR)),
-                                BP.Subobject(PackageOf(*CR), ClassOf(*CR), ArchetypeClass,
-                                             VarName + "_GEN_VARIABLE"),
+                                bReclassed ? BP.ClassDefaultObject(PackageOf(*CR), ClassOf(*CR))
+                                           : BP.Subobject(PackageOf(*CR), ClassOf(*CR), ArchetypeClass, VarName + "_GEN_VARIABLE"),
                                 OwnerClass, NodeGuid, Entry.second.Defaults, NativeTail(CR));
     }
 
