@@ -6219,10 +6219,16 @@ bool FCompiler::LowerDispatcherCall(const Json& Call, const Json& Callee, const 
     }
     if (C.RefParms.size() != C.Args.size()) C.RefParms.clear();
     /* C++'s Broadcast copies a reference parameter back after the handlers ran; execCallMulticastDelegate copies the
-       argument into a parameter block of its own and never back (ScriptCore.cpp 3032-3075). */
-    if (!WrittenRef.empty())
+       argument into a parameter block of its own and never back (ScriptCore.cpp 3032-3075). A dispatcher this build
+       declares can take its parameter another way; one a class cooked elsewhere declares (a game Blueprint's, another
+       mod's) cannot, and the editor's Call node broadcasts it as it is, so that only warns. */
+    if (!WrittenRef.empty() && (!Owner || Owner->IsGenerated()))
     { *Err = Disp + ".Broadcast: " + WrittenRef + " is a non-const reference, which a Broadcast never writes back "
              "to the caller; take it by value or by const reference"; return false; }
+    if (!WrittenRef.empty())
+        printf("  warning: %s::%s: %s.Broadcast: %s is a non-const reference of %s's dispatcher, which a Broadcast never "
+               "writes back to the caller: the handlers get the value, and what they write through it is lost\n",
+               Cur ? Cur->CppName.c_str() : "", CurFnName.c_str(), Disp.c_str(), WrittenRef.c_str(), Owner->CppName.c_str());
     return true;
 }
 
@@ -9220,11 +9226,19 @@ std::vector<bool> FCompiler::FinalAsSites(const std::string& Base, const std::st
 }
 
 /* What T has written from Off, the Len-byte token there, up to `::<Name>`: the record's name in as many parts as it is
-   written with (`Weapons::Rifle` before `::StaticClass`). Empty when Name does not follow. */
+   written with (`Weapons::Rifle` before `::StaticClass`). Empty when Name does not follow. A qualifier written from the
+   global namespace (`::Weapons::Rifle::StaticClass()`) begins at its `::` token, which names no part. */
 static std::string QualifierBefore(const std::string& T, size_t Off, size_t Len, const std::string& Name)
 {
     if (Off + Len > T.size()) return std::string();
     auto Ident = [](char C) { return std::isalnum(uint8(C)) || C == '_'; };
+    if (Len == 2 && T.compare(Off, 2, "::") == 0)
+    {
+        Off += 2;
+        while (Off < T.size() && (T[Off] == ' ' || T[Off] == '\t')) ++Off;
+        for (Len = 0; Off + Len < T.size() && Ident(T[Off + Len]); ++Len) {}
+        if (Len == 0) return std::string();
+    }
     std::string Qualifier = T.substr(Off, Len);
     for (size_t P = Off + Len;;)
     {
@@ -10025,8 +10039,18 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
     { *Err = CurFnName + ": AddComponent looks up a component template by name, and a mod class has no component "
              "templates, so it returns None; add one by class with AddComponentByClass"; return false; }
     /* A dispatcher's signature function is a stub the editor's backend never calls (KismetCompilerVMBackend.cpp
-       1248-1252): calling it runs nothing and broadcasts nothing. */
-    if (MethodName.size() > 19 && MethodName.compare(MethodName.size() - 19, 19, "__DelegateSignature") == 0)
+       1248-1252): calling it runs nothing and broadcasts nothing. The editor ends a bound event's name the same way
+       (`BndEvt__..._DeathSig__DelegateSignature`), and that is a function with a body: a signature is the one whose
+       class has a dispatcher of the name before the suffix, and that this build gives no body. */
+    const auto IsSignature = [&] {
+        const std::string Disp = MethodName.substr(0, MethodName.size() - 19);
+        const auto Own = MethodOwner.find(DeclId);
+        const FRecord* R = Own == MethodOwner.end() ? nullptr : Find(Own->second);
+        if (!R) return true;
+        if (R->IsGenerated() && CompilesMethod(*R, MethodName)) return false;
+        return std::any_of(R->Fields.begin(), R->Fields.end(), [&](const Json* F) { return Name(*F) == Disp; });
+    };
+    if (MethodName.size() > 19 && MethodName.compare(MethodName.size() - 19, 19, "__DelegateSignature") == 0 && IsSignature())
     { *Err = CurFnName + ": " + MethodName + " is the dispatcher's signature, which does nothing when called; call "
              + MethodName.substr(0, MethodName.size() - 19) + ".Broadcast(...)"; return false; }
     /* K2_SetTimer(this, "Name", ...) finds Name on the object at run time and sets no timer when it is missing or takes

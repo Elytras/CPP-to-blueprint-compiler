@@ -32,6 +32,7 @@ public:
   TSubclassOf<APawn> Pawn = APlayerCharacter::StaticClass();            // a game class below the one the slot takes
   TSubclassOf<AActor> Grunt = ENE_Spider_Grunt_Normal_C::StaticClass(); // a game Blueprint
   TSubclassOf<AActor> Mine = CdOther::StaticClass();                    // another of the mod's classes
+  TSubclassOf<AActor> Global = ::CdOther::StaticClass();                // named from the global namespace
   UClass *Self = ClassDefaults::StaticClass();                          // this class
   UClass *Any = UObject::StaticClass();                                 // a class in /Script/CoreUObject
   TSubclassOf<AActor> Empty = nullptr;
