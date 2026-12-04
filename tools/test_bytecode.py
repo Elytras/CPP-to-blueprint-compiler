@@ -7470,8 +7470,9 @@ def latent_links():
 
 def static_locals():
     """A static local lives in the ubergraph's frame, one per object: its initializer runs on the object's first call
-    only, and one with none starts at the frame's zero, which a loop round it does not reset. Anywhere else it is
-    refused, an inline function's too; a static constant needs no frame (LatentTest.Plain, in latent_runs)."""
+    only, and one with none starts at the frame's zero, which a loop round it does not reset. A method that keeps one
+    runs in the ubergraph whether or not it waits; one that returns a value cannot, and an inline function's static is
+    refused; a static constant needs no frame (LatentTest.Plain, in latent_runs)."""
     vm = VM(asset('LatentTest'), {'Delay': latent_call})
     for stage, want in ((4, 1502), (50, 1604)):          # Count = 4 + 10 once, then kept; Seen counts every round
         vm.self.vars['Stage'] = stage
@@ -7484,12 +7485,78 @@ def static_locals():
     vm.fire()
     proves('static-locals.static-int32-count-stage-10')
     assert other.vars['Calls'] == 1802 and vm.self.vars['Calls'] == 1604, (other.vars, vm.self.vars)
-    proves('static-locals.static-int32-count-n')
-    refused('StaticPlain', '  int32 N;\n  void F() { static int32 Count = N; ++Count; N = Count; }\n', 'lives in the ubergraph')
+    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/StaticPlain");\n'
+                             'class StaticPlain : public AActor {\npublic:\n  int32 N;\n'
+                             '  void F() { static int32 Count = N; ++Count; N = Count; }\n};\n', 'StaticPlain')
+    try:
+        vm = VM(os.path.join(out, 'StaticPlain'), N=5)
+        for _ in range(3): vm.call('F')                  # Count = 5 once, then 6, 7, 8
+        other = vm.new(N=40)
+        vm.call('F', on=other)
+        proves('static-locals.static-int32-count-n')
+        assert 'ExecuteUbergraph_StaticPlain' in vm.exports, vm.exports
+        assert (vm.self.vars['N'], other.vars['N']) == (8, 41), (vm.self.vars, other.vars)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    proves('static-locals.int32-next-static-int32-count')
+    refused('StaticValue', '  int32 Next() { static int32 Count = 0; return ++Count; }\n',
+            "static Count lives in the ubergraph's frame, where its function then runs: a function that resumes later "
+            "returns nothing")
     proves('inline-functions.static-int32-count-0', 'static-locals.static-int32-count-0')
     refused('StaticInline', '  inline void Bump() { static int32 Count = 0; ++Count; }\n'
             '  void F() { Bump(); UKismetSystemLibrary::Delay(1.0f); }\n', 'each expansion would keep its own')
-    print('ok  LatentTest.Counted: a static is initialized once per object and kept in its frame; refused outside one')
+    print('ok  LatentTest.Counted / StaticPlain: a static is initialized once per object and kept in its frame, waiting '
+          'or not; refused in a function that returns a value')
+
+
+DO_ONCE_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/DoOnceKept");
+class DoOnceKept : public AActor {
+public:
+  int32 Hits;
+  int32 Ticks;
+  void Tick() {
+    static bool Done;              // a DoOnce's flag: the ubergraph's frame keeps it per object
+    ++Ticks;
+    if (!Done) { Done = true; ++Hits; }
+    UKismetSystemLibrary::Delay(0.5f);
+  }
+};
+'''
+
+
+def do_once_kept():
+    """A DoOnce's flag lives in the ubergraph's frame, which the event reads before it writes it. bpdecomp writes such a
+    variable as a static of the event, which keeps the event in the ubergraph even once it stops waiting, as an editor
+    event that never waits lives there (PRJ_GrenadeLauncher's ReceiveTick). A plain local would restart at zero on
+    every call of a method that does not wait."""
+    tmp, out, _ = compile_to(DO_ONCE_SRC, 'DoOnceKept')
+    dec = os.path.join(tmp, 'dec')
+    proc = subprocess.run([sys.executable, '-I', '-c',
+                           'import sys; sys.path.insert(0, %r); import bpdecomp_model; '
+                           'bpdecomp_model.Api.__init__.__defaults__ = (%r,); import bpdecomp_emit; bpdecomp_emit.main()'
+                           % (HERE, os.path.abspath(UEAPI)), os.path.join(tmp, 'FSD', 'Content'), dec,
+                           '--mod', '/Game/_ElytrasMods/DoOnceKept=DOK'], capture_output=True, text=True)
+    try:
+        body = os.path.join(dec, 'DOK', 'DoOnceKept.cpp')
+        text = open(body, encoding='utf-8-sig').read()
+        proves('static-locals.bpdecomp-kept-state')
+        assert re.search(r'\n    static bool \w*Done;   // kept between calls', text), (text, proc.stdout + proc.stderr)
+        # Then the event stops waiting, and its gate still holds: once per object, not once per call.
+        with open(body, 'w', encoding='utf-8') as f: f.write(re.sub(r'.*UKismetSystemLibrary::Delay\(.*\n', '', text))
+        again = os.path.join(tmp, 'again', 'FSD', 'Content', '_ElytrasMods', 'DoOnceKept')
+        os.makedirs(again)
+        proc = assetgen_compile([os.path.join(dec, 'DOK', 'DOK.cpp'), UEAPI, again])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        vm = VM(os.path.join(again, 'DoOnceKept'))
+        for _ in range(3): vm.call('Tick')
+        other = vm.new()
+        vm.call('Tick', on=other)
+        proves('static-locals.bpdecomp-kept-state')
+        assert 'ExecuteUbergraph_DoOnceKept' in vm.exports, vm.exports
+        assert (vm.self.vars['Ticks'], vm.self.vars['Hits'], other.vars['Hits']) == (3, 1, 1), (vm.self.vars, other.vars)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('ok  DoOnceKept: bpdecomp writes a DoOnce flag the ubergraph frame held as a static; the gate survives calls')
 
 
 def await_runs():
@@ -7867,6 +7934,7 @@ latent_flags()
 latent_runs()
 latent_links()
 static_locals()
+do_once_kept()
 await_runs()
 await_values()
 delegate_targets()

@@ -3130,8 +3130,7 @@ private:
     std::string CurFnName;                            // Generate: the method being lowered
     const Json* CurFnDef = nullptr;                  // ... its definition, which a call from it never expands
     std::string LatentRefusal;                        // why that method cannot make a latent call, or empty
-    bool bMadeLatentCall = false;                     // LowerCall: it made one, so it moves into the ubergraph
-    std::string StaticLocal;                          // LowerBody: a static it keeps in the ubergraph's frame, or empty
+    bool bMadeLatentCall = false;                     // it made one, or keeps a static: it moves into the ubergraph
     std::map<std::string, std::pair<std::string, std::string>> StaticKept;   // a lambda's static's decl id -> its local and its
                                                                              // once flag, shared by every expansion of the lambda
     int32 LatentCount = 0;
@@ -12011,8 +12010,9 @@ bool FCompiler::LowerBody(const Json& Body, FBlueprintClass& BP, std::vector<FSt
                     }
                 }
                 /* A static keeps its value from one call to the next, and the one frame that outlives a call is the
-                   ubergraph's, one per object: a latent function's locals live there, so a static is one of them
-                   (Generate refuses it in any other function, once the body shows whether it waits). Its initialiser
+                   ubergraph's, one per object: a latent function's locals live there, so a static is one of them,
+                   and a function with one moves into the ubergraph whether or not it waits, as an editor event with a
+                   DoOnce lives there. It takes a waiting function's limits (LatentRefusal). Its initialiser
                    runs once, `if (!__Once<N>) { X = Init; __Once<N> = true; }`, the flag false and X zero as the
                    frame starts. A Blueprint local has no scope, so another local named X would be this same property
                    and reset it: the static takes a name no C++ local can have. One that holds a constant nothing
@@ -12026,7 +12026,13 @@ bool FCompiler::LowerBody(const Json& Body, FBlueprintClass& BP, std::vector<FSt
                     const bool bLambdaBody = !InlineStack.empty() && LambdaOps.count(InlineStack.back()->value("id", std::string()));
                     if (!InlineStack.empty() && !bLambdaBody)
                     { *Err = "static " + Name(D) + " in an inline function: each expansion would keep its own"; bOk = false; return; }
-                    if (StaticLocal.empty()) StaticLocal = Name(D);
+                    if (!LatentRefusal.empty())
+                    {
+                        *Err = "static " + Name(D) + " lives in the ubergraph's frame, where its function then runs: " + LatentRefusal;
+                        bOk = false;
+                        return;
+                    }
+                    bMadeLatentCall = true;
                     const auto Known = StaticKept.find(DeclId);
                     const bool bFirst = Known == StaticKept.end();
                     const std::string N = bFirst ? std::to_string(ReadTmpCounter++) : std::string();
@@ -25719,7 +25725,6 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         bCurNoOpt = IsNoOptDecl(Decl) || IsNoOptDecl(M);
         WarnedRefParms.clear();
         bMadeLatentCall = false;
-        StaticLocal.clear();
         StaticKept.clear();
         LatentCount = 0;
         Completions.clear();
@@ -25769,12 +25774,6 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
             Ret.Value.K = FArgIR::Local;
             Ret.Value.S = PD.Name;
             Stmts.push_back(std::move(Ret));
-        }
-        if (!StaticLocal.empty() && !bMadeLatentCall)
-        {
-            *Err = R.CppName + "::" + Fn.Name + ": static " + StaticLocal + " lives in the ubergraph's frame, which only a "
-                   "function that makes a latent call runs in; make " + StaticLocal + " a member";
-            return false;
         }
         if (!HoistReadsInList(Stmts, BP, Locals, Err))
         {
@@ -26036,7 +26035,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
 
         if (bMadeLatentCall)
         {
-            if (!bHasOwnWorld)
+            if (!bHasOwnWorld && (LatentCount || !Completions.empty()))     // not one there for a static alone
                 printf("  warning: %s::%s waits, and an object of this class finds its world only through its Outer: make "
                        "it with an actor or component as Outer, or the call does nothing and the function never resumes\n",
                        R.CppName.c_str(), Fn.Name.c_str());

@@ -2006,10 +2006,9 @@ int32 CountPasses(int32 N) {
 
 Notes:
 
-- In a function that makes a latent call, a local without an initializer keeps what the previous call left in it;
-  see [Latent calls](#latent-calls).
-- A `static` local is kept per object in a function that makes a latent call and is refused elsewhere; see
-  [Latent calls](#latent-calls).
+- In a function that runs in the ubergraph (one that makes a latent call or keeps a `static` local), a local without
+  an initializer keeps what the previous call left in it; see [Latent calls](#latent-calls).
+- A `static` local is kept per object, and its function runs in the ubergraph; see [Static locals](#static-locals).
 
 ### Names and scope
 
@@ -2587,7 +2586,7 @@ the body, as for an inline function.
 | <a id="lambdas.auto-a-auto-b-return"></a>`[](auto A, auto B) { return A + B; }` | A generic lambda expands as the specialization each call names. | Yes |
 | <a id="lambdas.a-lambda-calling-or-capturing"></a>A lambda calling, or capturing, another lambda | Each is expanded where its call is written. A mutable one cannot be captured by value. | Yes |
 | <a id="lambdas.ukismetsystemlibrary-delay-0-5f"></a>`UKismetSystemLibrary::Delay(0.5f);` in the body | The function that calls it becomes latent, and a snapshot lives in the frame across the wait. | Yes |
-| <a id="lambdas.static-int32-n-100"></a>`static int32 N = 100;` in the body | One for the lambda, shared by every call of it, initialised once, as in C++. It is a local of the method's ubergraph frame, as any function-local static is, so it keeps its value only in a method that waits; in one that does not, it is refused: "static N lives in the ubergraph's frame ... make N a member". | Yes |
+| <a id="lambdas.static-int32-n-100"></a>`static int32 N = 100;` in the body | One for the lambda, shared by every call of it, initialised once, as in C++. It is a local of the method's ubergraph frame, as any function-local static is, so the method runs in the ubergraph; one that returns a value is refused: "static N lives in the ubergraph's frame, where its function then runs: ...". | Yes |
 | <a id="lambdas.fact-fact-n-1"></a>A lambda calling itself (`Fact(Fact, N - 1)`) | Refused: "calls itself ... write a method". | Refused |
 | <a id="lambdas.auto-l2-l"></a>`auto L2 = L;` or `Use(L)` by value of a `mutable` lambda, `[*this]` | Refused: copying it would fork its state ("bind a reference"), and a Blueprint cannot copy its object. | Refused |
 | <a id="lambdas.int32-a"></a>A lambda returned from a function, kept in a container or struct, passed to a function that is not expanded, `+[](int32 A) {}`, `L.operator()(X)` | Refused, each with its own message: a lambda is a body to expand at a call, not a value that outlives its function. Write an inline method, or pass `{this, &C::F}` as a delegate. | Refused |
@@ -5746,8 +5745,9 @@ Notes:
 A latent call finishes later: `Delay`, `RetriggerableDelay`, the async loads, and every engine or game function with
 an `FLatentActionInfo` parameter. A method that makes one moves into the class's event graph, the ubergraph named
 `ExecuteUbergraph_<Class>`, as an editor event with a Delay node does. Its locals and parameters live in that graph's
-frame, one per object. The rule to remember: a method that waits returns `void`, takes no non-const reference parameters
-and is not `static`, and its caller carries on as soon as it reaches its first wait.
+frame, one per object. A method with a `static` local moves there too, waiting or not; see
+[Static locals](#static-locals). The rule to remember: a method that waits returns `void`, takes no non-const
+reference parameters and is not `static`, and its caller carries on as soon as it reaches its first wait.
 [examples/WaitForPlayer.cpp](examples/WaitForPlayer.cpp) waits in a loop until the player exists.
 
 ### Waiting with Delay
@@ -5936,7 +5936,9 @@ Notes:
 |---|---|---|
 | <a id="static-locals.static-int32-count-stage-10"></a>`static int32 Count = Stage + 10;` in a method that waits | The static lives in the object's frame. Its initializer runs on that object's first call only, and the value is kept after that: once per object, not once per program as in C++. A plain local of the same name elsewhere in the method is a separate variable and does not reset it. | Yes |
 | <a id="static-locals.static-int32-seen"></a>`static int32 Seen;` | Starts at zero on the object's first call and keeps its value across calls and loop rounds. A loop around it does not reset it, as it would a plain local. | Yes |
-| <a id="static-locals.static-int32-count-n"></a>`static int32 Count = N;` in a method that never waits | Refused: "static Count lives in the ubergraph's frame". Only the frame of a method that waits outlives a call. Make `Count` a member. | Refused |
+| <a id="static-locals.static-int32-count-n"></a>`static int32 Count = N;` in a method that never waits | The method runs in the ubergraph all the same, as an editor event does whether or not it waits, so the static is kept per object as in one that waits. Its plain locals without an initializer then keep their value between calls too. | Yes |
+| <a id="static-locals.int32-next-static-int32-count"></a>`int32 Next() { static int32 Count = 0; return ++Count; }` | Refused: "static Count lives in the ubergraph's frame, where its function then runs: a function that resumes later returns nothing and takes no non-const reference parameters". A function in the ubergraph has a waiting one's limits. Make `Count` a member. | Refused |
+| <a id="static-locals.bpdecomp-kept-state"></a>A DoOnce or Gate in an event graph, or a static like `Seen`, read back by bpdecomp | The flag lives in the ubergraph's frame, one per object, and the event reads it before it writes it. bpdecomp writes each such frame variable as a `static` of the event (`// kept between calls`), which keeps the event in the ubergraph even where it does not wait, as the editor's event runs there. A frame variable the event writes before reading stays a plain local, one several events use is a member, and an event that returns a value or writes through a parameter keeps its state in members. | Yes |
 | <a id="static-locals.static-int32-count-0"></a>`static int32 Count = 0;` in an inline helper | Refused: "each expansion would keep its own", unlike C++'s single static. | Refused |
 | <a id="static-locals.static-constexpr-int32-kfive-5"></a>`static constexpr int32 kFive = 5;` | A static that holds a constant nothing writes is replaced by that constant. It needs no frame, so it works in any method, waiting or not. | Yes |
 
@@ -6630,7 +6632,7 @@ listed here is refused with "unimplemented intrinsic".
 | `SpawnActor<T>(Class, Transform)` | Spawn Actor from Class. The new actor's construction script and BeginPlay run inside the call. | [Creating objects](#creating-objects) |
 | `SpawnActorDeferred<T>(Class, Transform)` | Spawn Actor with Expose on Spawn pins: set its variables, then call FinishSpawning. | [Creating objects](#creating-objects) |
 | `static inline const` and `static constexpr` members | An inline class variable: no property and no default, each use is its initializer. A static that is not `const` is refused. | [Constants](#constants) |
-| `static` local | In a function that waits, kept in the object's frame and initialized on that object's first call. Refused in a function that never waits and in an inline helper; a `static constexpr` local works anywhere. | [Latent calls](#latent-calls) |
+| `static` local | Kept in the object's frame and initialized on that object's first call; its function runs in the ubergraph. Refused in a function that returns a value and in an inline helper; a `static constexpr` local works anywhere. | [Latent calls](#latent-calls) |
 | `static` member function | Runs on the class default object. The statics of a function library can be called from other mods. | [Functions](#functions) |
 | `static_cast<T *>(Obj)` | No node: the reference passes through unchecked. Use `Cast<T>` when the object may not be a T. | [Types](#types) |
 | String `+`, `FString("Kills: ") + Count` | Append: each operand becomes a string, and the result converts to the destination type. | [Strings and text](#strings-and-text) |
@@ -7812,11 +7814,11 @@ so the retail game prints nothing. See [Strings and text](#strings-and-text) and
   variable and another path reaches without one, as in `if (Stop) UE_AWAIT(T->OnSuccess); UE_AWAIT(T->OnFail);`, or
   in a loop that can skip its await (`continue` before it). Fix: await the variable on every path before this await
   or on none, or assign it again on each path. See [Waiting on events](#waiting-on-events).
-- `<Class>::<Function>: static <Local> lives in the ubergraph's frame, which only a function that makes a latent call
-  runs in; make <Local> a member`: a `static` local that the function changes, as in
-  `static int32 Count = 0; ++Count;`, in a method that makes no latent call. Fix: make it a member of the class. A
-  `static constexpr` constant works anywhere, and a static local is allowed in a function that makes a latent call,
-  where each object keeps its own. See [Latent calls](#latent-calls).
+- `<Class>::<Function>: static <Local> lives in the ubergraph's frame, where its function then runs: a function that
+  resumes later returns nothing and takes no non-const reference parameters`: a `static` local that the function
+  changes, as in `static int32 Count = 0; ++Count;`, in a method that returns a value, takes a non-const reference or is
+  `static`. Fix: make it a member of the class. A `static constexpr` constant works anywhere. See
+  [Static locals](#static-locals).
 - `warning: <Class>::<Function>: modifying reference parameter <Parm> of an RPC reaches the caller only when the call
   runs locally; take it by value or const&`: an RPC writes through a `T&` parameter, as in
   `UE_SERVER void ServerBump(int32 &Count) { Count += 1; }`. The remote side gets a copy. The build goes on. Fix: take
