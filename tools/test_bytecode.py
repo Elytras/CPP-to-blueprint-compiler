@@ -2600,6 +2600,12 @@ def copy_back():
     # An inline's T& bound to `O->A` is A itself, through O pinned at the call: no copy, so no warning.
     vm = VM(t, Calls=7)
     assert vm.call('RefObjLive') == 12 and vm.self.vars == dict(Calls=12), vm.self.vars
+    # Through a cast that keeps the place, `(int32&)Calls`, it is still Calls: the body reads its write back (a copy
+    # would read 7), and neither that nor `(AActor*&)Pawn` is warned as a copy.
+    vm = VM(t, Calls=7)
+    proves('reference-parameters-and.addread-int32-calls-o')
+    assert vm.call('RefCast') == 12 and vm.self.vars == dict(Calls=12), vm.self.vars
+    assert 'InlineTest::RefCast' not in LOGS['InlineTest'], LOGS['InlineTest']
     for by in (-3, 4):
         vm = VM(t, Counter=5, Calls=0, Arr=[])
         got = vm.call('RefDeep', By=by)

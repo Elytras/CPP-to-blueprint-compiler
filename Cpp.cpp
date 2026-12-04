@@ -6331,6 +6331,24 @@ const Json* PeelLvalue(const Json* N)
     return N;
 }
 
+/* `(int32&)N`, `(AActor*&)Pawn`: a cast to a reference that changes nothing Blueprint stores, to the same type or from
+   one object pointer to another, is another name for its operand's place, as an inline body's reference parameter
+   binds it. Any other cast (`(int32&)F` of a float) is left where it is. */
+const Json* PeelRefCast(const Json* N)
+{
+    for (N = PeelLvalue(N); N && First(*N); N = PeelLvalue(First(*N)))
+    {
+        const std::string K = Kind(*N), Cast = N->value("castKind", std::string());
+        if ((K != "CStyleCastExpr" && K != "CXXReinterpretCastExpr" && K != "CXXStaticCastExpr" && K != "CXXConstCastExpr")
+            || N->value("valueCategory", std::string()) != "lvalue")
+            return N;
+        const std::string To = StripTypeKeywords(TypeOf(*N)), From = StripTypeKeywords(TypeOf(*First(*N)));
+        const bool bPointers = !To.empty() && To.back() == '*' && !From.empty() && From.back() == '*';
+        if (Cast != "NoOp" && !(Cast == "LValueBitCast" && bPointers)) return N;
+    }
+    return N;
+}
+
 bool IsTArrayElement(const Json& N);
 bool IsTMapElement(const Json& N);
 
@@ -16383,11 +16401,12 @@ bool FCompiler::ExpandInline(const Json& CallNode, const Json& Def, const std::s
         { *Err = "TODO: " + Method + " takes a mutable lambda by value, which copies its state: pass it by reference"; return false; }
     }
     /* A reference parameter is another name for a variable, or for a place under an object or an index (`O->A`,
-       `Arr[F()]`, `O->S.X`) fixed at the call, as binding a reference fixes it. */
+       `Arr[F()]`, `O->S.X`) fixed at the call, as binding a reference fixes it; through a cast that keeps the place
+       (PeelRefCast) too. */
     auto Aliased = [&](size_t I) -> const Json* {
         if (LamArg[I]) return nullptr;
         const std::string Type = TypeOf(*Parms[I]);
-        const Json* Bare = PeelLvalue(Args[I]);
+        const Json* Bare = PeelRefCast(Args[I]);
         if (Type.empty() || Type.back() != '&' || !Bare || IsDerefLvalue(*Bare)) return nullptr;
         return IsAliasable(*Bare) || IsAliasable(Unalias(*Bare)) || IsPinnable(*Bare) ? Bare : nullptr;
     };
