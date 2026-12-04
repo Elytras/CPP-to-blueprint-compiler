@@ -446,7 +446,9 @@ def delegate_signature_not_called(pkg):
             if n.op in CALLS:
                 name, flags = _function_flags(pkg, i, n)
                 STATS['calls checked' if flags is not None else 'calls by name only'] += 1
-                if (flags is not None and flags & FUNC_Delegate) or (name or '').endswith('__DelegateSignature'):
+                # The name only when the flags are not known: the editor ends bound events' names so too
+                # (BndEvt__..._DelegateSignature), plain functions a graph calls.
+                if flags & FUNC_Delegate if flags is not None else (name or '').endswith('__DelegateSignature'):
                     yield i, 'op %02x at mem %d calls the delegate signature %s' % (n.op, n.mem, name)
             elif n.op == 0x63:
                 name, flags = _function_flags(pkg, i, n)
