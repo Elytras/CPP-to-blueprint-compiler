@@ -9037,6 +9037,13 @@ void FCompiler::InferFromSources(std::vector<std::pair<std::string, std::string>
                 R.bClassIn = true;
                 R.InOwner = O;
             }
+    /* And one whose UE_CLASS names its path: in an absolute `Game::` namespace that is the path this mod would cook it
+       at too, yet it is the owner's (an API's exported headers beside their owner's UE_MOD_PACKAGE). */
+    for (auto& [Key, R] : Records)
+        if (!R.UePackage.empty() && R.InOwner.empty() && !R.bUeApi && !R.bIsStruct && !R.bIsPatch
+            && R.UePackage.compare(0, 6, "/Game/") == 0)
+            if (const std::string O = OwnerOf(R.CppName); !O.empty() && O != Mine)
+                R.InOwner = O;
 
     /* So is a UE_STRUCT or UE_ENUM there, as UE_STRUCT_IN / UE_ENUM_IN would say: its owner cooks it, and a copy cooked
        here would be another type, which the owner's saves and results do not hold. */
