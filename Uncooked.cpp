@@ -208,6 +208,9 @@ protected:
        shipped beside the stubs draws in the designer (the editor refuses a cooked package). */
     bool RemapDefault(FPropertyDef& D);
     bool RemapValue(FDefaultValue& V);
+    /* A cooked property's type objects (PropertyClass, MetaClass, Struct, Enum, its inner and value properties)
+       re-imported here, for a property this package writes itself. False when one has no import here. */
+    bool RemapProperty(FPropertyDef& D);
 
     const FPackage& Source;
     FPackage P;
@@ -315,6 +318,19 @@ bool FEditorPackage::RemapDefault(FPropertyDef& D)
         D.Members = Kept;
     }
     return RemapValue(D.Default);
+}
+
+bool FEditorPackage::RemapProperty(FPropertyDef& D)
+{
+    if (!Remap(D.Extra, D.Extra) || !Remap(D.Extra2, D.Extra2)) return false;
+    for (std::shared_ptr<FPropertyDef>* Sub : { &D.Inner, &D.Value })
+        if (*Sub)
+        {
+            auto Copy = std::make_shared<FPropertyDef>(**Sub);     // the cooked property keeps its own
+            if (!RemapProperty(*Copy)) return false;
+            *Sub = Copy;
+        }
+    return true;
 }
 
 bool FEditorPackage::PinTypeOf(const FPropertyDef& Prop, FPinType& Out)
@@ -1136,7 +1152,9 @@ bool FApiStructWriter::Write(const std::string& OutDir, std::string* Err)
             if (Err) *Err = Struct.StructName + ": member " + M.Name + " has no GUID suffix";
             return false;
         }
-        if (!PinTypeOf(M, VD.Type))
+        /* The compiled member is written here, so its type objects are this package's imports, not the cooked one's. */
+        FPropertyDef Kept = M;
+        if (!PinTypeOf(M, VD.Type) || !RemapProperty(Kept))
         {
             /* A member whose type is another mod's UE_STRUCT / UE_ENUM has no editor-side asset to
                point a pin at yet (Remap rejects a /Game outer). Skip it with a note - the same gap
@@ -1145,9 +1163,10 @@ bool FApiStructWriter::Write(const std::string& OutDir, std::string* Err)
                    Struct.StructName.c_str(), VD.Friendly.c_str());
             continue;
         }
+        if (!RemapDefault(Kept)) Kept.Default = FDefaultValue();     // an object default with no import here: none
         VD.SubObjPath = ObjectPath(VD.Type.SubCategoryObject);
         Descs.push_back(std::move(VD));
-        Members.push_back(M);
+        Members.push_back(std::move(Kept));
     }
     if (Descs.empty())
     {

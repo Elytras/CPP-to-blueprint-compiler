@@ -4937,6 +4937,41 @@ def api_stub():
     print('ok  NameTest: the API stub carries UE_CATEGORY, UE_TOOLTIP, UE_KEYWORDS, access and purity, and leaves a private field out')
 
 
+def api_stub_struct_types():
+    """A UE_STRUCT's API stub writes its compiled members itself, so each member's PropertyClass, MetaClass and Struct
+    name that stub's own imports, not the cooked package's rows at the same index: a StructProperty naming a class
+    crashes the editor's FStructProperty::LinkInternal."""
+    import struct, tempfile, dumptags
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, 'StatsApi.cpp')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/StatsApi");\n'
+                    'struct FMyStats {\n  UE_STRUCT;\n  TSubclassOf<AActor> Cls;\n  FVector Where;\n  UTexture2D* Icon;\n};\n'
+                    'class StatsApi : public AActor {\npublic:\n  FMyStats Stats;\n};\n')
+        for d in ('cooked', 'api'): os.makedirs(os.path.join(tmp, d))
+        proc = assetgen_compile([src, UEAPI, os.path.join(tmp, 'cooked'), '--api', os.path.join(tmp, 'api')])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        ua, ue, total, names, imports, exports = dumpexp.load(os.path.join(tmp, 'api', 'FMyStats'))
+    e = next(x for x in exports if x['name'] == 'FMyStats')
+    blob = ue[e['off'] - total: e['off'] - total + e['size']]
+    # The tags (EditorData, Guid), then UStruct's body: a bool, SuperStruct, Children, then ChildProperties, each an
+    # uncooked FProperty (FField's bHasMetaData included) and its type objects.
+    p = dumptags.tags(blob, 0, len(blob), names, 0, []) + 12
+    count, p = struct.unpack_from('<i', blob, p)[0], p + 4
+    members = {}
+    for _ in range(count):
+        ftype, name = names[struct.unpack_from('<i', blob, p)[0]], names[struct.unpack_from('<i', blob, p + 8)[0]]
+        p += 8 + 8 + 4 + 4 + 4 + 4 + 8 + 2 + 8 + 1     # type, name, flags, bHasMetaData, dim, size, flags, rep, notify, cond
+        n = {'ObjectProperty': 1, 'StructProperty': 1, 'ClassProperty': 2}[ftype]
+        refs = [imports[-i - 1] for i in struct.unpack_from('<%di' % n, blob, p)]
+        p += 4 * n
+        members[name.split('_')[0]] = (ftype, refs)
+    assert members == {'Cls': ('ClassProperty', ["Class'Class'", "Class'Actor'"]),
+                       'Where': ('StructProperty', ["ScriptStruct'Vector'"]),
+                       'Icon': ('ObjectProperty', ["Class'Texture2D'"])}, members
+    print("ok  FMyStats: a UE_STRUCT's API stub types its members with its own imports")
+
+
 def api_stub_widget():
     """The editor API stubs of WidgetTree's widget classes, and of NsTest's namespaced ones: a user widget's stub is a
     Widget Blueprint holding its designer tree, and every stub sits in the folder its package names."""
@@ -7142,6 +7177,7 @@ func_stub_super()
 engine_names()
 object_forwards()
 api_stub()
+api_stub_struct_types()
 api_stub_interface()
 api_stub_widget()
 api_stub_library()
