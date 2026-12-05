@@ -346,7 +346,7 @@ def read_tables(data):
     imports = [(name_at(i['class_name']), name_at(i['name'])) for i in irows]
     exports = [{"class": e['cls'], "outer": e['outer'], "name": name_at(e['name']), "is_asset": e['is_asset'] != 0,
                 "first": e['first'], "counts": e['counts']} for e in erows]
-    deps = list(struct.unpack_from("<%di" % sm['pcount'], data, sm['poff'])) if sm['pcount'] else []
+    deps = list(struct.unpack_from("<%di" % max(sm['pcount'], 0), data, sm['poff']))   # an editor package has -1
     return names, imports, exports, deps
 
 
