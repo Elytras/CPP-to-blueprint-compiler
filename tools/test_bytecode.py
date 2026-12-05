@@ -10549,6 +10549,21 @@ def drop_result():
     assert vm.self.vars['Calls'] == 111, vm.self.vars
 
 
+def cast_keeps_call():
+    """An unused local holding a cast of a call: the cast is pure, the call under it is not, so it still runs."""
+    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/CastGone");\n'
+                             'class CastGone : public AActor {\npublic:\n  int32 Counter;\n'
+                             '  AActor* Bump() { Counter = Counter + 1; return this; }\n'
+                             '  void Unused() { CastGone* X = Cast<CastGone>(Bump()); }\n};\n', 'CastGone')
+    try:
+        vm = VM(os.path.join(out, 'CastGone'), Counter=4)
+        vm.call('Unused')
+        assert vm.self.vars['Counter'] == 5, vm.self.vars
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('ok  CastGone: an unused Cast<T>(Call()) still makes the call')
+
+
 def out_array_reset():
     """A native's out TArray arrives empty (KismetCompilerVMBackend.cpp 1152-1174), so a native written against that
     contract - modelled here by one that only appends - leaves exactly what it found."""
@@ -10818,6 +10833,7 @@ enum_asset_ref()
 str_select()
 drop_result()
 print('ok  DropResult: a discarded FString / TArray result lands in a local, not the 64-byte statement buffer')
+cast_keeps_call()
 out_array_reset()
 print("ok  OutArrayReset: a native's out TArray is emptied just before the call (EX_SetArray), so it holds only what the "
       "call found")

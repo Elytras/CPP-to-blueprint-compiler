@@ -10687,7 +10687,8 @@ bool CallsImpure(const FArgIR& A)
     default: break;
     }
     if (A.Base && CallsImpure(*A.Base)) return true;
-    return A.K == FArgIR::Index && A.Sub
+    // an index, and a cast's operand (DynCast keeps it in Sub->Args[0]), any holder of operands
+    return A.Sub
         && std::any_of(A.Sub->Args.begin(), A.Sub->Args.end(), [](const FArgIR& I) { return CallsImpure(I); });
 }
 /* Every name a statement list may read. A whole-variable store to a Local (Assign / Decl) is the one mention that is
