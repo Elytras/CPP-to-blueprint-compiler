@@ -147,7 +147,6 @@ calling-rpcs.char-server-setrunning-false
 rpcs-in-subclasses.void-onrep-open-seen-10
 waiting-with-delay.ukismetsystemlibrary
 waiting-with-delay.upendinglatentactionlibrary
-waiting-with-delay.mover-findnearestpathfinderpoint
 when-the-code.tarray-int32-nums
 where-a-method.v-read64-addr
 async-loads.ukismetsystemlibrary-loadasset

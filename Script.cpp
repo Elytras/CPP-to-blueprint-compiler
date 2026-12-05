@@ -1023,6 +1023,11 @@ void FScript::Context(const std::function<void(FScript&)>& ObjectExpr,
     Memory += 4;
     if (RValue) FieldPath(RValue->Name, RValue->Owner);    // RValuePointer
     else NullFieldPath();
+    // A latent call inside (on another object, or on a CDO) leaves its Linkage patch position in Inner: carry it over,
+    // rebased, so EmitStmts ends the statement with a return and patches the resume point.
+    const int32 BaseStorage = int32(Ar.B.size());
+    for (const int32 At : Inner.LatentResumes) LatentResumes.push_back(BaseStorage + At);
+    ResumeSinks.insert(ResumeSinks.end(), Inner.ResumeSinks.begin(), Inner.ResumeSinks.end());
     Ar.Raw(Inner.Bytes().data(), Inner.Bytes().size());
     Memory += Inner.MemorySize();
 }

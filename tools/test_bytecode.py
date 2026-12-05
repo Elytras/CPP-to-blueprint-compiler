@@ -7481,6 +7481,33 @@ def latent_links():
     print('ok  LatentTest: each latent call resumes a statement of its own ubergraph, under a UUID of its own')
 
 
+def latent_on_object():
+    """A latent method called on another object goes through EX_Context; its FLatentActionInfo is built inside the
+    context's expression, and its Linkage must still be the end of the statement: the function parks there, and the code
+    after the call runs on the resume, reading the reference parameters the action filled in its frame. A Linkage left
+    at 0 ran straight on, then resumed at the ubergraph's computed jump, which jumps to itself."""
+    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/LatentPeer");\n'
+                             'class LatentPeer : public AActor {\npublic:\n  UDeepPathfinderMovement* Mover;\n'
+                             '  int32 Stage;\n  FVector At;\n  void Seek() {\n    bool Ok = false;\n    FVector Where;\n'
+                             '    Stage = 1;\n    Mover->FindNearestPathfinderPoint_Async(At, 500.0f, Ok, Where);\n'
+                             '    Stage = Ok ? 2 : 3;\n  }\n};\n', 'LatentPeer')
+    try:
+        mover = Obj('DeepPathfinderMovement')
+        vm = VM(os.path.join(out, 'LatentPeer'), {'FindNearestPathfinderPoint_Async': latent_call}, Mover=mover, Stage=0, At={})
+        vm.call('Seek')
+        [(fn, _, info, _)] = vm.latent
+        assert ('FindNearestPathfinderPoint_Async', mover) in [l[:2] for l in vm.log], vm.log
+        assert vm.self.vars['Stage'] == 1 and info[0] != 0, (vm.self.vars, info[0])     # parked, with a resume point
+        assert info[0] in vm.script('ExecuteUbergraph_LatentPeer')[1], info[0]
+        vm.frames[id(vm.self)]['Seek_Ok'] = True        # what the action leaves in the frame's Ok
+        vm.fire(0)
+        proves('waiting-with-delay.mover-findnearestpathfinderpoint')
+        assert vm.self.vars['Stage'] == 2 and not vm.latent, (vm.self.vars, vm.latent)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('ok  LatentPeer: a latent method on another object parks its function and resumes after it, reading its outs')
+
+
 def static_locals():
     """A static local lives in the ubergraph's frame, one per object: its initializer runs on the object's first call
     only, and one with none starts at the frame's zero, which a loop round it does not reset. A method that keeps one
@@ -7955,6 +7982,7 @@ uber_frames()
 latent_flags()
 latent_runs()
 latent_links()
+latent_on_object()
 static_locals()
 do_once_kept()
 await_runs()
