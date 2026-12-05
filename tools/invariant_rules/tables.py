@@ -808,7 +808,8 @@ def payload_exact(pkg):
         native = _native_class(pkg, t, e['cls'])
         if native != 'UserDefinedEnum' and native not in NATIVE_TAIL and native not in ISM_CLASSES: continue
         b, end = pkg.blob(k), pkg.tags(k).end
-        guid = struct.unpack_from('<i', b, end)[0]
+        if end is None: continue                            # unversioned values: the end is not knowable here
+        guid =struct.unpack_from('<i', b, end)[0]
         end += 4 + (16 if guid else 0)
         if native == 'UserDefinedEnum':
             cnt = struct.unpack_from('<i', b, end)[0]
