@@ -2255,6 +2255,7 @@ private:
     bool ReadOnlyLocal(const std::string& DeclId) const;
     bool LowerCall(const Json& CallExprNode, FBlueprintClass& BP, FCallIR& Out, std::string* Err);
     bool LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCallIR& Out, std::string* Err);
+    bool LowerReceiver(const Json& Call, FBlueprintClass& BP, FCallIR& C, std::string* Err);
     /* A child struct for its parent struct (StructUpcastBelow's cast): the parent's name, the child's, the child's own
        conversion `Get<Parent>From<Child>` as a call on it (null with none), and whether the layouts agree so that no
        slice is needed. */
@@ -7173,7 +7174,7 @@ bool FCompiler::LowerAddress(const Json& Lvalue, FBlueprintClass& BP, FArgIR& Ou
         Out = FArgIR();
         Out.K = FArgIR::Call;
         Out.Sub = std::make_shared<FCallIR>();
-        if (!LowerCall(*N, BP, *Out.Sub, Err)) return false;
+        if (!LowerCall(*N, BP, *Out.Sub, Err) || !LowerReceiver(*N, BP, *Out.Sub, Err)) return false;     // `Peer->Slot(1)`
         Out.InnerType = "int64";
         return true;
     }
@@ -7397,6 +7398,40 @@ bool FCompiler::LowerArg(const Json& ArgNode, FBlueprintClass& BP, FArgIR& Out, 
             return false;
     }
     return ConvertArg(OuterType, BP, Out, Err);
+}
+
+/* `Peer->F(...)`, the call lowered into C: the object it runs on goes into C's Target. Every caller that lowers a member
+   call runs this on the call itself: LowerArgRaw and LowerAddress after LowerCall, and LowerCall and LowerCallBody on the
+   bare call before they wrap it in an __Inline__ block (UE5's 4-byte temps for a native float&, a latent call's value),
+   whose own Target nothing would read. Any other __Inline__ has its object already: an inline expansion runs on `this`
+   or takes the object as an argument, LowerBoundArgs pins it in its body. A method on `this`, or one forwarded with its
+   object as the first argument, has none. */
+bool FCompiler::LowerReceiver(const Json& Call, FBlueprintClass& BP, FCallIR& C, std::string* Err)
+{
+    if (Kind(Call) != "CXXMemberCallExpr" || C.Intrinsic == "__Inline__" || C.bReceiverIsArg || C.Target) return true;
+    const Json* Callee = Strip(First(Call));
+    const Json* Obj = Callee ? Strip(First(*Callee)) : nullptr;
+    if (!Obj || Kind(*Obj) == "CXXThisExpr") return true;
+    C.Target = std::make_shared<FArgIR>();
+    if (!LowerArg(*Obj, BP, *C.Target, Err)) return false;
+    /* `Spider->QueueMontage(M)`, a native interface's function on an object of a class implementing it: the
+       editor's EX_InterfaceContext of the object, as for `TScriptInterface<INetMontageAble>(Spider)->...`. */
+    if (C.Target->K != FArgIR::InterfaceCtx && !C.VirtualName.empty())
+        if (auto Owner = MethodOwner.find(Callee->value("referencedMemberDecl", std::string())); Owner != MethodOwner.end())
+            if (const FRecord* IR = Find(Owner->second); IR && IR->IsNative() && IR->CppName[0] == 'I')
+            {
+                FArgIR Ctx;
+                Ctx.K = FArgIR::InterfaceCtx;
+                Ctx.Base = std::make_shared<FArgIR>(std::move(*C.Target));
+                *C.Target = std::move(Ctx);
+            }
+    /* Through an interface the implementation is found by name, as the Blueprint compiler calls it. */
+    if (C.Target->K == FArgIR::InterfaceCtx)
+    {
+        auto Owner = MethodOwner.find(Callee->value("referencedMemberDecl", std::string()));
+        C.VirtualName = UeNameOf(Owner == MethodOwner.end() ? nullptr : Find(Owner->second), Name(*Callee));
+    }
+    return true;
 }
 
 bool FCompiler::LowerArgRaw(const Json& Node, const std::string& OuterType, FBlueprintClass& BP,
@@ -7728,28 +7763,7 @@ bool FCompiler::LowerArgRaw(const Json& Node, const std::string& OuterType, FBlu
         }
         Out.K = FArgIR::Call;
         Out.Sub = std::make_shared<FCallIR>();
-        if (!LowerCall(*N, BP, *Out.Sub, Err)) return false;
-        if (Kind(*Obj) == "CXXThisExpr" || Out.Sub->bReceiverIsArg) return true;
-        Out.Sub->Target = std::make_shared<FArgIR>();
-        if (!LowerArg(*Obj, BP, *Out.Sub->Target, Err)) return false;
-        /* `Spider->QueueMontage(M)`, a native interface's function on an object of a class implementing it: the
-           editor's EX_InterfaceContext of the object, as for `TScriptInterface<INetMontageAble>(Spider)->...`. */
-        if (Out.Sub->Target->K != FArgIR::InterfaceCtx && !Out.Sub->VirtualName.empty())
-            if (auto Owner = MethodOwner.find(Callee->value("referencedMemberDecl", std::string())); Owner != MethodOwner.end())
-                if (const FRecord* IR = Find(Owner->second); IR && IR->IsNative() && IR->CppName[0] == 'I')
-                {
-                    FArgIR Ctx;
-                    Ctx.K = FArgIR::InterfaceCtx;
-                    Ctx.Base = std::make_shared<FArgIR>(std::move(*Out.Sub->Target));
-                    *Out.Sub->Target = std::move(Ctx);
-                }
-        /* Through an interface the implementation is found by name, as the Blueprint compiler calls it. */
-        if (Out.Sub->Target->K == FArgIR::InterfaceCtx)
-        {
-            auto Owner = MethodOwner.find(Callee->value("referencedMemberDecl", std::string()));
-            Out.Sub->VirtualName = UeNameOf(Owner == MethodOwner.end() ? nullptr : Find(Owner->second), Name(*Callee));
-        }
-        return true;
+        return LowerCall(*N, BP, *Out.Sub, Err) && LowerReceiver(*N, BP, *Out.Sub, Err);
     }
     if (K == "CXXOperatorCallExpr")
     {
@@ -9916,6 +9930,7 @@ bool FCompiler::LowerCall(const Json& CallExprNode, FBlueprintClass& BP, FCallIR
     const std::string ResultType = StripTypeKeywords(TypeOf(CallExprNode));
     if (ResultType != "void")
     { *Err = "a native call with a float& parameter and a result: call it as a statement, or take the result separately"; return false; }
+    if (!LowerReceiver(CallExprNode, BP, Out, Err)) return false;     // the call in the block runs on the object
     auto Body = std::make_shared<std::vector<FStmtIR>>();
     auto Set = [&](const FArgIR& Var, FArgIR Value) {
         FStmtIR& St = Body->emplace_back();
@@ -10622,6 +10637,7 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
         if (!ResultLocal.empty())
         {
             /* The call, then its value: the local the completion event filled in before the resume. */
+            if (!LowerReceiver(CallExprNode, BP, Out, Err)) return false;     // the call in the block runs on the object
             auto Block = std::make_shared<std::vector<FStmtIR>>(1);
             (*Block)[0].K = FStmtIR::Block;
             (*Block)[0].Body = std::make_shared<std::vector<FStmtIR>>(1);

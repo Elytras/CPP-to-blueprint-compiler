@@ -167,5 +167,28 @@ class ModStructOffsetTests(unittest.TestCase):
         self.assertEqual(offsets, [8])
 
 
+@unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
+class FloatRefOnObjectTests(unittest.TestCase):
+    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
+                           'UE_MOD_PACKAGE("/Game/_ElytrasMods/StickRc");',
+                           'class StickRc : public AActor {', 'public:', '  APlayerController* PC;', '  float Sum;',
+                           '  void Read() {', '    float X = 0.0f, Y = 0.0f;',
+                           '    PC->GetInputAnalogStickState(EControllerAnalogStick::CAS_LeftStick, X, Y);',
+                           '    Sum = X + Y;', '  }', '};', ''])
+
+    def test_a_native_float_ref_call_on_another_object_runs_on_it(self):
+        # the call goes through 4-byte temps in a block of its own; the call in it still runs on PC, not on this actor
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, 'src'))
+        src = os.path.join(out, 'src', 'StickRc.cpp')
+        open(src, 'w').write(self.SOURCE)
+        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'StickRc.uasset'), recursive=True)[0][:-7])
+        calls = [on for n in pkg.script(pkg.find('Read')) for m, on in n.on_self() for op in m.ops
+                 if op[0] == 'obj' and op[1] < 0 and pkg.path(op[1]).split(':')[-1] == 'GetInputAnalogStickState']
+        self.assertEqual(calls, [False])                    # one call, inside an EX_Context of PC
+
+
 if __name__ == '__main__':
     unittest.main()

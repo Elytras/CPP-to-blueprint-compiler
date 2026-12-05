@@ -4264,6 +4264,29 @@ pointer_behaviour()
 pointer_more()
 
 
+def ref_return_on_peer():
+    """A reference return called on another object, read and assigned: the call runs on that object (an EX_Context of
+    Peer), as `Peer->Slot(1)` says, not on self. The address is a TArray element, which runscript's memory does not
+    hold, so what is checked is where the call runs."""
+    import invariants
+    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/RefPeer");\n'
+                             'class RefPeer : public AActor {\npublic:\n  TArray<int32> Slots;\n  RefPeer* Peer;\n'
+                             '  int32 &Slot(int32 I) { return Slots[I]; }\n'
+                             '  int32 ReadPeer() { return Peer->Slot(1); }\n'
+                             '  void WritePeer() { Peer->Slot(1) = 7; }\n};\n', 'RefPeer')
+    try:
+        pkg = invariants.Package(os.path.join(out, 'RefPeer'))
+        for fn in ('ReadPeer', 'WritePeer'):
+            calls = [on for n in pkg.script(pkg.find(fn)) for m, on in n.on_self() if ('name', 'Slot') in m.ops]
+            assert calls == [False], (fn, calls)            # one call of Slot, inside the context
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('ok  RefPeer: a reference return called on another object runs on that object')
+
+
+ref_return_on_peer()
+
+
 def array_through():
     """ArrayThrough: a TArray whose header is in memory, in place, through a reference bound once or `(*P)[I]`."""
     import runscript, struct
