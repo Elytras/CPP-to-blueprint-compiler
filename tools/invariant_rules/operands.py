@@ -124,10 +124,12 @@ _OPERAND_NATIVE = []
 def native_tables():
     """The Native tables of NATIVE_DUMP, built once and cached in a pickle in the temp folder (never in the repo). The
     cache is written to a side file and renamed over, so a process reading it meanwhile never sees half of one, and a
-    cache that cannot be written only costs the next run a rebuild."""
+    cache that cannot be written only costs the next run a rebuild. It is keyed by the dump's full path and contents
+    (dump_key), so a re-dump into the same folder, or a same-named dump elsewhere, builds its own."""
     if _OPERAND_NATIVE: return _OPERAND_NATIVE[0]
     import tempfile
-    cache = os.path.join(tempfile.gettempdir(), 'invariants_native_v2_%s.pickle' % re.sub(r'\W', '_', os.path.basename(NATIVE_DUMP or 'none')))
+    cache = os.path.join(tempfile.gettempdir(), 'invariants_native_v2_%s_%s.pickle' % (
+        re.sub(r'\W', '_', os.path.basename(NATIVE_DUMP or 'none')), dump_key(NATIVE_DUMP)))
     try:
         with open(cache, 'rb') as f: nat = pickle.load(f)
         if not isinstance(nat, _NS) or not hasattr(nat, 'structs'): raise ValueError('not a table')

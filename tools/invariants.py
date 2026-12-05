@@ -370,6 +370,18 @@ SDK_DUMP = os.environ.get('INVARIANTS_SDK') or None
 _LOADED = {}
 
 
+def dump_key(dump):
+    """A short key for a dump's identity, for the rules' caches of what they parse from it: its full path plus the
+    mtime and size of its GObjects dump, so a re-dump into the same folder (Dumper-7 moves the old one to _OLD)
+    is never read through a stale cache."""
+    if not dump: return 'none'
+    import hashlib
+    gobj = os.path.join(dump, 'GObjects-Dump-WithProperties.txt')
+    st = os.stat(gobj if os.path.exists(gobj) else dump) if os.path.exists(dump) else None
+    ident = '%s|%s|%s' % (os.path.normcase(os.path.abspath(dump)), st and st.st_mtime_ns, st and st.st_size)
+    return hashlib.sha1(ident.encode()).hexdigest()[:12]
+
+
 def load(base):
     """Package(base), read once per process: rules that follow a parent class into its own package share it."""
     key = os.path.normcase(os.path.abspath(base))

@@ -253,11 +253,12 @@ _SDK = []
 
 
 def sdk():
-    """The SDK index, parsed once and cached beside the temp dir (keyed by the dump's build)."""
+    """The SDK index, parsed once and cached in the temp dir, keyed by the dump's folder and its contents (dump_key)."""
     if _SDK: return _SDK[0]
     if not SDK_DIR or not os.path.isdir(SDK_DIR):
         _SDK.append(None); return None
-    cache = os.path.join(tempfile.gettempdir(), 'typing_sdk2_%s.pickle' % re.sub(r'\W', '_', SDK_DIR)[-60:])
+    cache = os.path.join(tempfile.gettempdir(), 'typing_sdk2_%s_%s.pickle' % (re.sub(r'\W', '_', SDK_DIR)[-60:],
+                                                                              dump_key(SDK_DUMP)))
     try:
         idx = pickle.load(open(cache, 'rb'))
     except Exception:
