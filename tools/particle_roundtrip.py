@@ -9,7 +9,7 @@ UNiagaraSystem (NS_*, DRG's 494); --list gives the packages instead of a walk. P
 or fails, then a tally; writes <work>/report.txt.
 
 The suite uses the same pieces on its own particle systems (particle_decompile in test_bytecode.py)."""
-import argparse, os, re, shutil, struct, subprocess, sys
+import argparse, hashlib, os, re, shutil, struct, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -275,7 +275,8 @@ def short(v):
 def one(args, path):
     """Round trip of one package (its /Game path): ('ok' | 'differs' | 'decompile' | 'compile', lines)."""
     folder, name = path.rsplit('/', 1)
-    mod = 'RT_' + ''.join(c if c.isalnum() else '_' for c in name)
+    # the folder's hash too: two packages of one name in different folders (--only matches the name) run at once
+    mod = 'RT_%s_%s' % (''.join(c if c.isalnum() else '_' for c in name), hashlib.sha1(path.encode()).hexdigest()[:8])
     work = os.path.join(args.work, mod)
     shutil.rmtree(work, ignore_errors=True)
     layout(work, args.ueapi)
