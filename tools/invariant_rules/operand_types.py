@@ -794,7 +794,8 @@ def typing_literal_receiver(pkg):
                 for a in values(a0):
                     if a.op in LITERALS and judged(me, lit_fits(pkg, a, t)) is False:
                         yield i, 'op %02x at mem %d writes %r into %s (%r)' % (a.op, a.mem, LIT.get(a.op, a.op), where, t)
-                    if a.op in (0x65, 0x3D, 0x3F) and t is not None:
+                    # Element types only for a container slot: elsewhere lit_fits has reported the kind, and t.sub is a path.
+                    if a.op in (0x65, 0x3D, 0x3F) and t is not None and t.cls in ('ArrayProperty', 'SetProperty', 'MapProperty'):
                         tys, want = const_inner(pkg, a), (t.sub if isinstance(t.sub, tuple) else (t.sub,))
                         if tys and len(tys) == len(want) and judged(me, None if None in [same(x, y) for x, y in zip(tys, want)]
                                                                     else all(same(x, y) for x, y in zip(tys, want))) is False:
