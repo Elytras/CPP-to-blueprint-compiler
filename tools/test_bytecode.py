@@ -7543,6 +7543,13 @@ def do_once_kept():
         assert re.search(r'\n    static bool \w*Done;   // kept between calls', text), (text, proc.stdout + proc.stderr)
         # Then the event stops waiting, and its gate still holds: once per object, not once per call.
         with open(body, 'w', encoding='utf-8') as f: f.write(re.sub(r'.*UKismetSystemLibrary::Delay\(.*\n', '', text))
+        # bpdecomp writes the include for a mod folder two levels below AssetGen's parent; a checkout of AssetGen alone
+        # has no AssetGen/ folder there, so point it at this checkout's include/.
+        header = os.path.join(dec, 'DOK', 'DOK.h')
+        hText = open(header, encoding='utf-8-sig').read()
+        with open(header, 'w', encoding='utf-8') as f:
+            f.write(hText.replace('"../../AssetGen/include/Objects.h"',
+                                  '"%s"' % os.path.join(AG, 'include', 'Objects.h').replace(os.sep, '/')))
         again = os.path.join(tmp, 'again', 'FSD', 'Content', '_ElytrasMods', 'DoOnceKept')
         os.makedirs(again)
         proc = assetgen_compile([os.path.join(dec, 'DOK', 'DOK.cpp'), UEAPI, again])
