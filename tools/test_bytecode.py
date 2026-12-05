@@ -2600,6 +2600,12 @@ def copy_back():
     # An inline's T& bound to `O->A` is A itself, through O pinned at the call: no copy, so no warning.
     vm = VM(t, Calls=7)
     assert vm.call('RefObjLive') == 12 and vm.self.vars == dict(Calls=12), vm.self.vars
+    # Through a cast that keeps the place, `(int32&)Calls`, it is still Calls: the body reads its write back (a copy
+    # would read 7), and neither that nor `(AActor*&)Pawn` is warned as a copy.
+    vm = VM(t, Calls=7)
+    proves('reference-parameters-and.addread-int32-calls-o')
+    assert vm.call('RefCast') == 12 and vm.self.vars == dict(Calls=12), vm.self.vars
+    assert 'InlineTest::RefCast' not in LOGS['InlineTest'], LOGS['InlineTest']
     for by in (-3, 4):
         vm = VM(t, Counter=5, Calls=0, Arr=[])
         got = vm.call('RefDeep', By=by)
@@ -6453,10 +6459,17 @@ def edits():
     # ECreatureSize is `: uint32`, no enum a variable can be, but a native member of one is an edit: the same tag
     proves('editing-a-game.creaturesize-ecreaturesize-large')
     assert after['CreatureSize'] == 'EnumProperty size=8 enum=ECreatureSize: ECreatureSize::Large', after
-    for same in ('EnemyClass', 'IdealSpawnSize'):
-        assert after[same] == before[same], (same, before[same], after[same])
+    assert after['IdealSpawnSize'] == before['IdealSpawnSize'], (before, after)
     la, lb = dumpexp.load(a), dumpexp.load(b)
     assert lb[3][:len(la[3])] == la[3] and lb[4][:len(la[4])] == la[4], 'a name or an import moved'
+    # A soft class member: the tag the cooker writes for one (as the AssetTest original has it), an FSoftObjectPath of
+    # the new path's name, number 0, and an empty sub-path. The engine resolves it when the class is loaded.
+    proves('editing-a-game.enemyclass-game-a-bp-a')
+    assert after['EnemyClass'].startswith('SoftObjectProperty size=12: ') and \
+        before['EnemyClass'].startswith('SoftObjectProperty size=12: '), (before['EnemyClass'], after['EnemyClass'])
+    name, number, sub = struct.unpack('<iii', bytes.fromhex(after['EnemyClass'].split()[-1]))
+    assert (lb[3][name], number, sub) == ('/Game/Enemies/Spider/Exploder/ENE_Spider_Exploder.ENE_Spider_Exploder_C', 0, 0), \
+        (lb[3][name], number, sub)
     raw = bytes.fromhex(after['VeteranClasses'].split()[-1])
     vets = struct.unpack_from('<%di' % struct.unpack_from('<i', raw)[0], raw, 4)
     paths = [ref(b, v) for v in vets]
@@ -7782,6 +7795,8 @@ def spawn_runs():
     assert vm.call('OwnClassByMacro') == 'SpawnTest_C'
     proves('staticclass-on-the.weapons-rifle-staticclass')
     assert vm.call('GearClass') == 'USpawnGear_C'       # named in parts, not the UObject it inherits StaticClass from
+    proves('staticclass-on-the.weapons-rifle-staticclass-global')
+    assert vm.call('GlobalGearClass') == 'USpawnGear_C'  # `::Gear::...`: read after the global namespace's `::`
     probe = vm.call('MakeProbe')
     proves('objects-and-widgets.newobject-uenemycontext-this', 'staticclass-on-the.newobject-uenemycontext-this')
     assert (probe.cls, probe.vars['args']) == ('USpawnProbe_C', ('USpawnProbe_C', me)), probe.vars
@@ -12490,6 +12505,42 @@ def native_dispatcher_refusals():
             'EventTriggeredDelegate is a native dispatcher that is not BlueprintAssignable')
 
 
+def dispatch_other_ref():
+    """DispatchOtherRef broadcasts a game Blueprint's dispatcher whose parameter is a non-const reference
+    (ENE_WalkingPlagueheart_C::UpdateShieldStatus): it compiles with a warning, the editor's Call node taking it, and runs
+    the bound handler with the argument; what the handler writes through the reference stays in the broadcast's own
+    parameter block (execCallMulticastDelegate, ScriptCore.cpp 3032-3075), so the caller's array keeps its two items."""
+    base = asset('DispatchOtherRef')
+    keeps_invariants(base)
+    proves('broadcast.heart-updateshieldstatus-broadcast')
+    assert re.search(r'warning: DispatchOtherRef::Fire: UpdateShieldStatus\.Broadcast: .* is a non-const reference of .*'
+                     r'never writes back', LOGS['DispatchOtherRef']), LOGS['DispatchOtherRef']
+    vm = VM(base, {}, Got=0)
+    vm.self.vars['Heart'] = Obj('ENE_WalkingPlagueheart_C')
+    vm.call('Hook')
+    proves('broadcast.heart-updateshieldstatus-broadcast')
+    assert vm.call('Fire') == 2 and vm.self.vars['Got'] == 2, vm.self.vars
+
+
+def dispatch_sig_named():
+    """DispatchSigNamed calls a method of its own named as the editor names a bound event, ending in
+    __DelegateSignature: it has a body, so the call runs it. A call to a dispatcher's own signature is still refused."""
+    base = asset('DispatchSigNamed')
+    keeps_invariants(base)
+    vm = VM(base, {}, Got=1)
+    vm.call('Fire', 3)
+    proves('broadcast.base-bndevt-delegatesignature')
+    assert vm.self.vars['Got'] == 4, vm.self.vars
+    proves('broadcast.onping-delegatesignature-1')
+    refused('DispatchSigCall', '  UE_DISPATCHER(OnPing, int32 N);\n  void Fire() { OnPing__DelegateSignature(1); }\n',
+            "Fire: OnPing__DelegateSignature is the dispatcher's signature, which does nothing when called")
+
+
+dispatch_other_ref()
+print('ok  DispatchOtherRef: a game Blueprint\'s dispatcher with a non-const reference broadcasts, with a warning, and '
+      'writes nothing back')
+dispatch_sig_named()
+print('ok  DispatchSigNamed: a method with a body named ..__DelegateSignature is called; a dispatcher\'s signature is not')
 dispatch_other_fire()
 print('ok  DispatchOtherFire: a broadcast on a sibling\'s and a game Blueprint\'s dispatcher through a pointer names its '
       'class\'s signature and reaches what is bound there')
@@ -14895,7 +14946,9 @@ def class_defaults():
     cdo = pkg.find('Default__ClassDefaults_C')
     got = tag_values(pkg, cdo, pkg.tags(cdo))
     want = {'Kind': CD_ACTOR, 'Pawn': CD_PLAYER, 'Grunt': CD_GRUNT, 'Mine': cd_class('CdOther'),
-            'Self': cd_class('ClassDefaults'), 'Any': CD_OBJECT, 'Kinds': [CD_ACTOR, cd_class('CdOther')]}
+            'Global': cd_class('CdOther'), 'Self': cd_class('ClassDefaults'), 'Any': CD_OBJECT,
+            'Kinds': [CD_ACTOR, cd_class('CdOther')]}
+    proves('staticclass-on-the.weapons-rifle-staticclass-global')   # Global: `::CdOther::StaticClass()`, not AActor
     proves('member-variables.aactor-target',
            'defaults.int32-hits-0',
            'defaults.tsubclassof-aactor-kind-aactor',
@@ -16879,10 +16932,39 @@ def timeline_refusals():
         refused(mod, body, why, base=base)
 
 
+def timelines_game():
+    """TimelinesGame redefines BP_NewSandStorm_C's timeline pin functions, Fadin__UpdateFunc and Fadeout__FinishedFunc.
+    The game's TimelineTemplates name them, and CreateTimelineComponent binds each name on the actor (BindUFunction:
+    FindFunction from the actor's class up), so what it reaches on the child is the child's function of that name: each
+    is the parent's function's override (its super), takes no parameter, and runs its body. With --game the game's
+    templates are read for the names too."""
+    base = asset('TimelinesGame')
+    keeps_invariants(base)
+    pkg = invariants.Package(base)
+    sand = '/Game/Landscape/Biomes/Biomes_Ingame/SandblastedCorridors/BP_NewSandstorm.BP_NewSandStorm_C:'
+    for fn in ('Fadin__UpdateFunc', 'Fadeout__FinishedFunc'):
+        i = next(k for k, e in enumerate(pkg.exports) if e['name'] == fn)
+        proves('declaring-a-timeline.fadin-updatefunc')
+        assert pkg.path(pkg.exports[i]['super']) == sand + fn, (fn, pkg.exports[i]['super'])
+        assert not [q.name for q in pkg.struct(i).props if q.flags & 0x80], (fn, pkg.struct(i).props)    # CPF_Parm
+    if GAME:
+        game = timelines_of(os.path.join(GAME, 'Landscape', 'Biomes', 'Biomes_Ingame', 'SandblastedCorridors', 'BP_NewSandstorm'))
+        assert (game['Fadin']['UpdateFunctionName'], game['Fadeout']['FinishedFunctionName']) == (
+            'Fadin__UpdateFunc', 'Fadeout__FinishedFunc'), game
+    vm = VM(base, {}, Updates=0, Ends=0, Seen=0.0)
+    vm.self.vars['Fadin_ZeroToOne_D260EBF6476C34297BC10A928022C9AF'] = 0.5
+    vm.call('Fadin__UpdateFunc')
+    vm.call('Fadeout__FinishedFunc')
+    proves('declaring-a-timeline.fadin-updatefunc')
+    assert {k: vm.self.vars[k] for k in ('Updates', 'Ends', 'Seen')} == {'Updates': 1, 'Ends': 1, 'Seen': 0.5}, vm.self.vars
+
+
 timelines()
 print('ok  Timelines: UE_TIMELINE cooks the template - length, options, the methods by name, the direction variable - '
       'and a curve per track with its keys sorted and the editor\'s Auto tangents, the component, track and direction '
       'variables with the editor\'s flags; a subclass lists its own; the methods run (and FadingLamp)')
+timelines_game()
+print('ok  TimelinesGame: a child of a game Blueprint overrides the functions its timelines call by name')
 timeline_refusals()
 print('ok  TimelineRefusals: a timeline on no actor, a bad length or option, a track or method of no timeline, a key '
       'of the wrong shape, no keys or times, a method that is no function of the object or takes or returns anything, '
@@ -18590,18 +18672,22 @@ silent_drops()
 def foreign_game_namespace():
     """A class in an absolute `Game::` namespace, in a header of another mod's folder, is that mod's: imported at the path
     its namespace gives, never cooked into the mod that includes the header (the path is the same whoever cooks it, so
-    it used to read as this mod's own). The owner's own compile still cooks it."""
+    it used to read as this mod's own), with or without a UE_CLASS naming that path, as an API's exported headers spell
+    it. The owner's own compile still cooks it."""
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         for d in ('ModA', 'ModB'): os.makedirs(os.path.join(tmp, d))
         head = '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\n'
         a_cls = ('namespace Game::_ElytrasMods::ModA_lib {\nclass UOtherThing : public UObject {\npublic:\n  int32 Count;\n'
-                 '  int32 Bump(int32 N) { return N + Count; }\n};\n}\n')
+                 '  int32 Bump(int32 N) { return N + Count; }\n};\n'
+                 'class UNamedThing : public UObject {\npublic:\n'
+                 '  UE_CLASS("/Game/_ElytrasMods/ModA_lib/UNamedThing", "UNamedThing_C");\n  int32 Count;\n};\n}\n')
         files = {'ModA/A.h': '#pragma once\n' + head + a_cls,
                  'ModA/A.cpp': '#include "A.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/ModA");\n'
                                'class AModA : public AActor {\npublic:\n  int32 G(Game::_ElytrasMods::ModA_lib::UOtherThing *T) { return T->Bump(1); }\n};\n',
                  'ModB/B.cpp': head + '#include "../ModA/A.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/ModB");\n'
-                               'class AModB : public AActor {\npublic:\n  int32 F(Game::_ElytrasMods::ModA_lib::UOtherThing *T) { return T->Bump(2); }\n};\n'}
+                               'class AModB : public AActor {\npublic:\n  int32 F(Game::_ElytrasMods::ModA_lib::UOtherThing *T) { return T->Bump(2); }\n'
+                               '  int32 H(Game::_ElytrasMods::ModA_lib::UNamedThing *T) { return T->Count; }\n};\n'}
         for rel, text in files.items():
             with open(os.path.join(tmp, rel), 'w', encoding='utf-8') as f: f.write(text)
         for mod, cooks in (('ModB', False), ('ModA', True)):
@@ -18610,6 +18696,8 @@ def foreign_game_namespace():
             proc = assetgen_compile([os.path.join(tmp, mod, mod[-1] + '.cpp'), UEAPI, out])
             assert proc.returncode == 0, proc.stdout + proc.stderr
             assert ('Game::_ElytrasMods::ModA_lib::UOtherThing ->' in proc.stdout) == cooks, (mod, proc.stdout)
+            proves('sharing-a-class.include-named')
+            assert ('Game::_ElytrasMods::ModA_lib::UNamedThing ->' in proc.stdout) == cooks, (mod, proc.stdout)
     proves('sharing-a-class.include-turrets-turrets-h')
 
 

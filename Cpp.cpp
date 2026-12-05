@@ -6219,10 +6219,16 @@ bool FCompiler::LowerDispatcherCall(const Json& Call, const Json& Callee, const 
     }
     if (C.RefParms.size() != C.Args.size()) C.RefParms.clear();
     /* C++'s Broadcast copies a reference parameter back after the handlers ran; execCallMulticastDelegate copies the
-       argument into a parameter block of its own and never back (ScriptCore.cpp 3032-3075). */
-    if (!WrittenRef.empty())
+       argument into a parameter block of its own and never back (ScriptCore.cpp 3032-3075). A dispatcher this build
+       declares can take its parameter another way; one a class cooked elsewhere declares (a game Blueprint's, another
+       mod's) cannot, and the editor's Call node broadcasts it as it is, so that only warns. */
+    if (!WrittenRef.empty() && (!Owner || Owner->IsGenerated()))
     { *Err = Disp + ".Broadcast: " + WrittenRef + " is a non-const reference, which a Broadcast never writes back "
              "to the caller; take it by value or by const reference"; return false; }
+    if (!WrittenRef.empty())
+        printf("  warning: %s::%s: %s.Broadcast: %s is a non-const reference of %s's dispatcher, which a Broadcast never "
+               "writes back to the caller: the handlers get the value, and what they write through it is lost\n",
+               Cur ? Cur->CppName.c_str() : "", CurFnName.c_str(), Disp.c_str(), WrittenRef.c_str(), Owner->CppName.c_str());
     return true;
 }
 
@@ -6328,6 +6334,24 @@ const Json* PeelLvalue(const Json* N)
     while (N && First(*N) && (Kind(*N) == "ParenExpr" || Kind(*N) == "ExprWithCleanups"
                               || (Kind(*N) == "ImplicitCastExpr" && N->value("castKind", std::string()) == "NoOp")))
         N = First(*N);
+    return N;
+}
+
+/* `(int32&)N`, `(AActor*&)Pawn`: a cast to a reference that changes nothing Blueprint stores, to the same type or from
+   one object pointer to another, is another name for its operand's place, as an inline body's reference parameter
+   binds it. Any other cast (`(int32&)F` of a float) is left where it is. */
+const Json* PeelRefCast(const Json* N)
+{
+    for (N = PeelLvalue(N); N && First(*N); N = PeelLvalue(First(*N)))
+    {
+        const std::string K = Kind(*N), Cast = N->value("castKind", std::string());
+        if ((K != "CStyleCastExpr" && K != "CXXReinterpretCastExpr" && K != "CXXStaticCastExpr" && K != "CXXConstCastExpr")
+            || N->value("valueCategory", std::string()) != "lvalue")
+            return N;
+        const std::string To = StripTypeKeywords(TypeOf(*N)), From = StripTypeKeywords(TypeOf(*First(*N)));
+        const bool bPointers = !To.empty() && To.back() == '*' && !From.empty() && From.back() == '*';
+        if (Cast != "NoOp" && !(Cast == "LValueBitCast" && bPointers)) return N;
+    }
     return N;
 }
 
@@ -9019,6 +9043,13 @@ void FCompiler::InferFromSources(std::vector<std::pair<std::string, std::string>
                 R.bClassIn = true;
                 R.InOwner = O;
             }
+    /* And one whose UE_CLASS names its path: in an absolute `Game::` namespace that is the path this mod would cook it
+       at too, yet it is the owner's (an API's exported headers beside their owner's UE_MOD_PACKAGE). */
+    for (auto& [Key, R] : Records)
+        if (!R.UePackage.empty() && R.InOwner.empty() && !R.bUeApi && !R.bIsStruct && !R.bIsPatch
+            && R.UePackage.compare(0, 6, "/Game/") == 0)
+            if (const std::string O = OwnerOf(R.CppName); !O.empty() && O != Mine)
+                R.InOwner = O;
 
     /* So is a UE_STRUCT or UE_ENUM there, as UE_STRUCT_IN / UE_ENUM_IN would say: its owner cooks it, and a copy cooked
        here would be another type, which the owner's saves and results do not hold. */
@@ -9195,11 +9226,19 @@ std::vector<bool> FCompiler::FinalAsSites(const std::string& Base, const std::st
 }
 
 /* What T has written from Off, the Len-byte token there, up to `::<Name>`: the record's name in as many parts as it is
-   written with (`Weapons::Rifle` before `::StaticClass`). Empty when Name does not follow. */
+   written with (`Weapons::Rifle` before `::StaticClass`). Empty when Name does not follow. A qualifier written from the
+   global namespace (`::Weapons::Rifle::StaticClass()`) begins at its `::` token, which names no part. */
 static std::string QualifierBefore(const std::string& T, size_t Off, size_t Len, const std::string& Name)
 {
     if (Off + Len > T.size()) return std::string();
     auto Ident = [](char C) { return std::isalnum(uint8(C)) || C == '_'; };
+    if (Len == 2 && T.compare(Off, 2, "::") == 0)
+    {
+        Off += 2;
+        while (Off < T.size() && (T[Off] == ' ' || T[Off] == '\t')) ++Off;
+        for (Len = 0; Off + Len < T.size() && Ident(T[Off + Len]); ++Len) {}
+        if (Len == 0) return std::string();
+    }
     std::string Qualifier = T.substr(Off, Len);
     for (size_t P = Off + Len;;)
     {
@@ -10000,8 +10039,18 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
     { *Err = CurFnName + ": AddComponent looks up a component template by name, and a mod class has no component "
              "templates, so it returns None; add one by class with AddComponentByClass"; return false; }
     /* A dispatcher's signature function is a stub the editor's backend never calls (KismetCompilerVMBackend.cpp
-       1248-1252): calling it runs nothing and broadcasts nothing. */
-    if (MethodName.size() > 19 && MethodName.compare(MethodName.size() - 19, 19, "__DelegateSignature") == 0)
+       1248-1252): calling it runs nothing and broadcasts nothing. The editor ends a bound event's name the same way
+       (`BndEvt__..._DeathSig__DelegateSignature`), and that is a function with a body: a signature is the one whose
+       class has a dispatcher of the name before the suffix, and that this build gives no body. */
+    const auto IsSignature = [&] {
+        const std::string Disp = MethodName.substr(0, MethodName.size() - 19);
+        const auto Own = MethodOwner.find(DeclId);
+        const FRecord* R = Own == MethodOwner.end() ? nullptr : Find(Own->second);
+        if (!R) return true;
+        if (R->IsGenerated() && CompilesMethod(*R, MethodName)) return false;
+        return std::any_of(R->Fields.begin(), R->Fields.end(), [&](const Json* F) { return Name(*F) == Disp; });
+    };
+    if (MethodName.size() > 19 && MethodName.compare(MethodName.size() - 19, 19, "__DelegateSignature") == 0 && IsSignature())
     { *Err = CurFnName + ": " + MethodName + " is the dispatcher's signature, which does nothing when called; call "
              + MethodName.substr(0, MethodName.size() - 19) + ".Broadcast(...)"; return false; }
     /* K2_SetTimer(this, "Name", ...) finds Name on the object at run time and sets no timer when it is missing or takes
@@ -16383,11 +16432,12 @@ bool FCompiler::ExpandInline(const Json& CallNode, const Json& Def, const std::s
         { *Err = "TODO: " + Method + " takes a mutable lambda by value, which copies its state: pass it by reference"; return false; }
     }
     /* A reference parameter is another name for a variable, or for a place under an object or an index (`O->A`,
-       `Arr[F()]`, `O->S.X`) fixed at the call, as binding a reference fixes it. */
+       `Arr[F()]`, `O->S.X`) fixed at the call, as binding a reference fixes it; through a cast that keeps the place
+       (PeelRefCast) too. */
     auto Aliased = [&](size_t I) -> const Json* {
         if (LamArg[I]) return nullptr;
         const std::string Type = TypeOf(*Parms[I]);
-        const Json* Bare = PeelLvalue(Args[I]);
+        const Json* Bare = PeelRefCast(Args[I]);
         if (Type.empty() || Type.back() != '&' || !Bare || IsDerefLvalue(*Bare)) return nullptr;
         return IsAliasable(*Bare) || IsAliasable(Unalias(*Bare)) || IsPinnable(*Bare) ? Bare : nullptr;
     };
