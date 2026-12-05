@@ -196,7 +196,7 @@ def ueapi():
             cpp[m.group(1)] = path
             parent[path] = m.group(2)
             body[path] = m.group(5)
-            subs[path] = {k: tuple(v.split(' ', 1)) for k, v in
+            subs[path] = {k: tuple(v.rsplit(' ', 1)) for k, v in
                           re.findall(r'(\w+)__UeSubobject = "([^"]+)"', m.group(5))}
     for p, base in list(parent.items()): parent[p] = cpp.get(base) if base else None
     _API.update(parent=parent, subobjects=subs, body=body)

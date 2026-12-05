@@ -14924,8 +14924,8 @@ bool FCompiler::CheckMemberNames(const FRecord& R, std::string* Err) const
     for (const FRecord* A = R.Base.empty() ? nullptr : Find(R.Base); A; A = A->Base.empty() ? nullptr : Find(A->Base))
         for (const auto& [Member, Spec] : A->Subobjects)
             for (const std::string& C : R.Components)
-                if (Lower(C) == Lower(Spec.substr(0, Spec.find(' '))))
-                { *Err = R.CppName + "::" + C + ": " + A->CppName + " already has a default subobject " + Spec.substr(0, Spec.find(' '))
+                if (Lower(C) == Lower(Spec.substr(0, Spec.rfind(' '))))
+                { *Err = R.CppName + "::" + C + ": " + A->CppName + " already has a default subobject " + Spec.substr(0, Spec.rfind(' '))
                          + " (its " + Member + "); rename the component"; return false; }
     for (const FRecord* A = R.Base.empty() ? nullptr : Find(R.Base); A; A = A->Base.empty() ? nullptr : Find(A->Base))
     {
@@ -21913,7 +21913,7 @@ bool FCompiler::PatchDefaults(const FRecord& Bp, const Json& Body, const std::st
                     bOk = false;
                     return;
                 }
-                Object = Cdo + ":" + Sub->second.substr(0, Sub->second.find(' '));
+                Object = Cdo + ":" + Sub->second.substr(0, Sub->second.rfind(' '));
             }
         }
         const FRecord* DR = DeclarerOf(*Lhs);
@@ -23512,12 +23512,12 @@ bool FCompiler::ScanInstanced(const FRecord& A, std::vector<FInstSpec>& Out, std
                 const FRecord* Engine = A.Base.empty() ? nullptr : Find(A.Base);
                 while (Engine && Engine->UePackage.compare(0, 8, "/Script/") != 0) Engine = Find(Engine->Base);
                 const auto Sub = Engine ? Engine->Subobjects.find(S.Component) : std::map<std::string, std::string>::const_iterator();
-                if (!Engine || Sub == Engine->Subobjects.end() || Sub->second.find(' ') == std::string::npos)
+                if (!Engine || Sub == Engine->Subobjects.end() || Sub->second.rfind(' ') == std::string::npos)
                     return Refuse("UeApi does not say which default subobject " + S.Component + " is - regenerate it with "
                                   "genueapi, which reads that off the object dump");
                 S.Outer = FInstSpec::NativeSubobject;
                 S.Subobject = Sub->second;
-                S.Path = Sub->second.substr(0, Sub->second.find(' ')) + ":" + S.Name;
+                S.Path = Sub->second.substr(0, Sub->second.rfind(' ')) + ":" + S.Name;
             }
             else return Refuse("UE_INSTANCED's outer " + S.Component + " is no component of this class or one above it");
             if (S.Path.empty()) S.Path = S.Name;
@@ -23867,11 +23867,11 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
                 const std::string* Sub = nullptr;
                 if (Engine)
                     if (auto It = Engine->Subobjects.find(Of); It != Engine->Subobjects.end()) Sub = &It->second;
-                if (!Sub || Sub->find(' ') == std::string::npos)
+                if (!Sub || Sub->rfind(' ') == std::string::npos)
                 { *Err = Where + ": UeApi does not say which default subobject " + Of + " is on " + (Engine ? Engine->UeName : R.Base)
                          + " - regenerate it with genueapi, which reads that off the object dump; a member that is no "
                          "default subobject is attached to at run time, with AttachToComponent"; return false; }
-                A.Parent = Sub->substr(0, Sub->find(' '));
+                A.Parent = Sub->substr(0, Sub->rfind(' '));
                 A.bNative = true;
             }
             Attachments[Comp] = A;
@@ -25146,7 +25146,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         const std::string* Sub = nullptr;
         if (EngineParent)
             if (auto It = EngineParent->Subobjects.find(Entry.first); It != EngineParent->Subobjects.end()) Sub = &It->second;
-        const size_t Space = Sub ? Sub->find(' ') : std::string::npos;
+        const size_t Space = Sub ? Sub->rfind(' ') : std::string::npos;
         const size_t Dot = Sub ? Sub->rfind('.') : std::string::npos;
         if (Space == std::string::npos || Dot == std::string::npos || Dot < Space)
         {
@@ -25180,7 +25180,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
             const auto It = NativeParent->Subobjects.find(Comp);
             if (It == NativeParent->Subobjects.end()) continue;     // B's own compile refuses it
             const std::string& Sub = It->second;
-            const size_t Space = Sub.find(' '), Dot = Sub.rfind('.');
+            const size_t Space = Sub.rfind(' '), Dot = Sub.rfind('.');
             if (Space == std::string::npos || Dot == std::string::npos || Dot < Space) continue;
             BP.AddParentSubobject(Sub.substr(0, Space), Sub.substr(Space + 1, Dot - Space - 1), Sub.substr(Dot + 1));
         }
@@ -25425,7 +25425,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
                     if (T.Outer == FInstSpec::NativeSubobject)
                     {
                         const std::string& Sub = T.Subobject;
-                        const size_t Space = Sub.find(' '), Dot = Sub.rfind('.');
+                        const size_t Space = Sub.rfind(' '), Dot = Sub.rfind('.');
                         At = BP.Subobject(Sub.substr(Space + 1, Dot - Space - 1), Sub.substr(Dot + 1), At, Sub.substr(0, Space));
                     }
                     return BP.Subobject(PackageOf(*T.Class), ClassOf(*T.Class), At, T.Name);
@@ -25510,7 +25510,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
                 : S.Outer == FInstSpec::InheritedComponent ? FBlueprintClass::FInstanced::ComponentOverride
                 : S.Outer == FInstSpec::NativeSubobject ? FBlueprintClass::FInstanced::SubobjectOverride
                 : S.Outer == FInstSpec::InInstanced ? FBlueprintClass::FInstanced::Instanced : FBlueprintClass::FInstanced::Cdo;
-        O.OuterName = S.Outer == FInstSpec::NativeSubobject ? S.Subobject.substr(0, S.Subobject.find(' ')) : S.Root;
+        O.OuterName = S.Outer == FInstSpec::NativeSubobject ? S.Subobject.substr(0, S.Subobject.rfind(' ')) : S.Root;
         O.OuterId = S.Parent + 1;
         O.Name = S.Name;
         O.Class = BP.EngineClass(PackageOf(*S.Class), ClassOf(*S.Class));
