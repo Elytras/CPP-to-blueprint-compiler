@@ -684,14 +684,16 @@ class Body:
         """Puts src where root reads the variable key, if nothing root runs before that read has an effect src could
         see or that could see src run earlier. False (root unchanged) otherwise."""
         order = []
-        def visit(x, parent, at):
-            order.append((x, parent, at))
-            for j, k in enumerate(x.kids): visit(k, x, j)
-        visit(root, None, None)
+        def visit(x, parent, at, in_index):
+            order.append((x, parent, at, in_index))
+            for j, k in enumerate(x.kids): visit(k, x, j, in_index or (x.op == 0x69 and j == 0))
+        visit(root, None, None, False)
         src_calls = any(x.op in CALLS and not s.fx.is_pure_call(s, x) for x in walk(src))
-        for x, parent, at in order:
+        for x, parent, at, in_index in order:
             if x.op in (0x00, 0x48) and var_name(x) == key:
                 if parent is None: return False
+                # switch_value writes its index once per case: a call there would run once per case
+                if in_index and any(y.op in CALLS for y in walk(src)): return False
                 if parent.op in LETS and at == 0: return False            # written, not read
                 if parent.op in CALLS and s.fx.is_out_arg(s, parent, at): return False
                 if parent.op in (0x31, 0x39, 0x3B) and at == 0: return False
