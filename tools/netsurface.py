@@ -5,7 +5,9 @@
 A host and a client running two versions of a mod still play together only while what the engine replicates matches
 on both: a replicated class's path and bReplicates, its replicated properties (name and type), its RPCs (name, the
 Server / Client / Multicast and Reliable flags, the parameters), the replicated components it constructs, and every
-mod struct those carry (fields and their cooked names). Values, defaults, function bodies and everything not
+mod struct those carry (fields and their cooked names). Properties and struct fields are kept in declaration order,
+with their ArrayDim: the engine numbers a class's replicated properties (RepIndex) and lays out a struct by offset,
+so a reorder is a wire break too. Values, defaults, function bodies and everything not
 replicated are free to change.
 
 --write saves the surface as the baseline, the released version's. --check compares the build with it: a class or
@@ -50,7 +52,7 @@ def replicates(p, i):
 def class_surface(p, i, structs):
     st = p.struct(i)
     me = i + 1
-    props = {q.name: type_of(p, q, structs) for q in st.props if q.flags & CPF_NET}
+    props = [[q.name, type_of(p, q, structs), q.dim] for q in st.props if q.flags & CPF_NET]
     rpcs, comps = {}, {}
     for k, e in enumerate(p.exports):
         if e['outer'] != me: continue
@@ -71,11 +73,12 @@ def class_surface(p, i, structs):
 
 
 def struct_fields(where, structs):
-    """A mod struct's fields, by their cooked names; None for one this build cannot read (an engine struct)."""
+    """A mod struct's fields in order, [cooked name, type, ArrayDim]; None for one this build cannot read (an engine
+    struct)."""
     if not where: return None
     p, k = where
     st = p.struct(k)
-    return {q.name: type_of(p, q, structs) for q in st.props} if st else None
+    return [[q.name, type_of(p, q, structs), q.dim] for q in st.props] if st else None
 
 
 def surface(content):
@@ -104,7 +107,11 @@ def check(baseline, now):
                 problems.append('%s %s: gone from the replicated surface' % (KIND[part], path))
                 continue
             got = now[part][path]
-            for key in sorted(set(was) | set(got)) if part == 'structs' else ('super', 'replicates', 'properties', 'rpcs', 'components'):
+            if part == 'structs':
+                if was != got:
+                    problems.append('struct %s: fields were %s, now %s' % (path, json.dumps(was), json.dumps(got)))
+                continue
+            for key in ('super', 'replicates', 'properties', 'rpcs', 'components'):
                 a, b = was.get(key), got.get(key)
                 if a != b:
                     problems.append('%s %s: %s was %s, now %s' % (KIND[part], path, key, json.dumps(a, sort_keys=True), json.dumps(b, sort_keys=True)))
