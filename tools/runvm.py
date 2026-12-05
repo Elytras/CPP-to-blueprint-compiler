@@ -440,8 +440,12 @@ class VM:
             elif o == 0x31: store(n.kids[0], [ev(k) for k in n.kids[1:]])   # SetArray: the variable, emptied, then each element
             elif o in (0x39, 0x3B):                         # SetSet / SetMap, as runscript runs them
                 elems = [ev(k) for k in n.kids[1:]]
-                store(n.kids[0], dict(zip(elems[::2], elems[1::2])) if o == 0x3B else
-                      [e for i, e in enumerate(elems) if e not in elems[:i]])
+                v = {} if o == 0x3B else []                 # each Added: an equal one (FName / FString case) is replaced
+                if o == 0x3B:
+                    for k, x in zip(elems[::2], elems[1::2]): runscript._map_add(v, k, x)
+                else:
+                    for e in elems: runscript._set_add(v, e)
+                store(n.kids[0], v)
             elif o != 0xB: ev(n)
         raise SystemExit('vm: runaway loop in ' + fn)
 
