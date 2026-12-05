@@ -5606,7 +5606,7 @@ bool FCompiler::ZeroArg(const std::string& Type, FBlueprintClass& BP, FArgIR& Ou
         if (!ZeroArg(SI->second.Fields[I].first, BP, Zeros[I], Err)) return false;
         // a native float member is a 4-byte FloatProperty on UE5: an EX_DoubleConst would write 8 bytes into it
         if (R && IsSingleNative(*R) && StripTypeKeywords(SI->second.Fields[I].first) == "float") ToSingle(Zeros[I], BP);
-        if (Ctor &&SI->second.Fields[I].second == Ctor->Member) Zeros[I].F = Ctor->Value;
+        if (Ctor && SI->second.Fields[I].second == Ctor->Member) Zeros[I].F = Ctor->Value;
         bByMembers = bByMembers || Zeros[I].K == FArgIR::Call;
     }
     if (bByMembers) return LowerStructByMembers(T, SI->second, Zeros, BP, Out, Err);
@@ -21332,7 +21332,7 @@ bool FCompiler::MemberOffset(const std::string& StructType, const std::string& M
         int32 Size = 0, Align = 1;
         if (!LayoutOf(Type, &Size, &Align, Err)) return false;
         if (Mod && IsUE5() && StripTypeKeywords(Type) == "float") Size = Align = 8;     // S40: a DoubleProperty
-        At =(At + Align - 1) / Align * Align;
+        At = (At + Align - 1) / Align * Align;
         if (Name == Member) Found = At;
         At += Size;
         MaxAlign = std::max(MaxAlign, Align);
