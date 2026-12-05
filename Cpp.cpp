@@ -3654,7 +3654,10 @@ bool FCompiler::Collect(std::string* Err)
             /* No fixed type (a mod's own `enum { kMax = 1000 };`): C++ makes it int, or wider if a value needs it. */
             bool bWide = false;
             for (const auto& En : Mine) bWide |= En.second < INT32_MIN || En.second > INT32_MAX;
-            const int32 Width = Under.empty() ? (bWide ? 8 : 4) : Canon == "uint8" ? 1 : Canon == "int64" ? 8 : 4;
+            /* An unsigned 64-bit enum is 8 wide as well, so its enumerators keep all their bits as values; its Canon
+               stays as is, which keeps UE_ENUM refusing it. `uint64` arrives desugared, as "unsigned long long". */
+            const bool b64 = Canon == "int64" || Under == "unsigned long long" || Under == "uint64" || Under == "unsigned __int64";
+            const int32 Width = Under.empty() ? (bWide ? 8 : 4) : Canon == "uint8" ? 1 : b64 ? 8 : 4;
             ForEach(N, [&](const Json& C) { if (Kind(C) == "EnumConstantDecl") EnumConstWidth[C.value("id", std::string())] = Width; });
             return;
         }
