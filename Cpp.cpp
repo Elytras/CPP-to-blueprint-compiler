@@ -5601,7 +5601,9 @@ bool FCompiler::ZeroArg(const std::string& Type, FBlueprintClass& BP, FArgIR& Ou
     for (size_t I : Each)
     {
         if (!ZeroArg(SI->second.Fields[I].first, BP, Zeros[I], Err)) return false;
-        if (Ctor && SI->second.Fields[I].second == Ctor->Member) Zeros[I].F = Ctor->Value;
+        // a native float member is a 4-byte FloatProperty on UE5: an EX_DoubleConst would write 8 bytes into it
+        if (R && IsSingleNative(*R) && StripTypeKeywords(SI->second.Fields[I].first) == "float") ToSingle(Zeros[I], BP);
+        if (Ctor &&SI->second.Fields[I].second == Ctor->Member) Zeros[I].F = Ctor->Value;
         bByMembers = bByMembers || Zeros[I].K == FArgIR::Call;
     }
     if (bByMembers) return LowerStructByMembers(T, SI->second, Zeros, BP, Out, Err);

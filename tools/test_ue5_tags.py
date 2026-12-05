@@ -123,5 +123,26 @@ class FloatViewTests(unittest.TestCase):
         self.assertIn('Conv_FloatToDouble', called)             # the view's element is a FloatProperty, widened where it is used
 
 
+@unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
+class ZeroStructTests(unittest.TestCase):
+    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
+                           'UE_MOD_PACKAGE("/Game/_ElytrasMods/ZeroColorRc");',
+                           'class ZeroColorRc : public UObject {', 'public:', '  FLinearColor Tint;',
+                           '  void Reset() { Tint = FLinearColor(); }', '};', ''])
+
+    def test_a_native_structs_zero_writes_its_floats_as_four_bytes(self):
+        # FLinearColor's R/G/B/A are 4-byte FloatProperties: an EX_DoubleConst steps 8 bytes into each, past the struct's end
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, 'src'))
+        src = os.path.join(out, 'src', 'ZeroColorRc.cpp')
+        open(src, 'w').write(self.SOURCE)
+        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'ZeroColorRc.uasset'), recursive=True)[0][:-7])
+        ops = [m.op for n in pkg.script(pkg.find('Reset')) for m in n.walk()]
+        self.assertNotIn(0x37, ops)                         # EX_DoubleConst
+        self.assertEqual(ops.count(0x1E), 4, ops)           # EX_FloatConst, one per member
+
+
 if __name__ == '__main__':
     unittest.main()
