@@ -218,7 +218,7 @@ class Package:
             t['index'] = r.i32() if flags & 1 else 0
             if kind == 'StructProperty' and kids: t['struct'] = kids[0][0]; t['struct_guid'] = b''
             elif kind == 'BoolProperty': t['bool'] = 1 if flags & 0x10 else 0
-            elif kind in ('ByteProperty', 'EnumProperty') and kids: t['enum'] = kids[0][0]
+            elif kind in ('ByteProperty', 'EnumProperty'): t['enum'] = kids[0][0] if kids else 'None'  # a plain byte: UE4's spelling
             elif kind in ('ArrayProperty', 'SetProperty') and kids:
                 t['inner'] = kids[0][0]
                 if kids[0][1]: t['enum' if kids[0][0] in ('EnumProperty', 'ByteProperty') else 'struct'] = kids[0][1][0][0]
@@ -368,6 +368,18 @@ UEAPI_DIR = os.environ.get('INVARIANTS_UEAPI') or os.path.normpath(os.path.join(
                                                                                 '..', '..', 'BpMods', 'UeApi'))
 SDK_DUMP = os.environ.get('INVARIANTS_SDK') or None
 _LOADED = {}
+
+
+def dump_key(dump):
+    """A short key for a dump's identity, for the rules' caches of what they parse from it: its full path plus the
+    mtime and size of its GObjects dump, so a re-dump into the same folder (Dumper-7 moves the old one to _OLD)
+    is never read through a stale cache."""
+    if not dump: return 'none'
+    import hashlib
+    gobj = os.path.join(dump, 'GObjects-Dump-WithProperties.txt')
+    st = os.stat(gobj if os.path.exists(gobj) else dump) if os.path.exists(dump) else None
+    ident = '%s|%s|%s' % (os.path.normcase(os.path.abspath(dump)), st and st.st_mtime_ns, st and st.st_size)
+    return hashlib.sha1(ident.encode()).hexdigest()[:12]
 
 
 def load(base):

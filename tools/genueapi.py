@@ -744,12 +744,14 @@ def beside(pkg, target):
     return os.path.relpath(target, os.path.dirname(pkg) or ".").replace(os.sep, "/")
 
 
-def emit_struct(st, conv_names, methods, spell):
+def emit_struct(st, conv_names, methods, spell, field=rooted):
+    """field spells a game struct's member type: main passes its `rewrite`, which maps Dumper-7's `class UFoo_C` to
+    the emitted Blueprint class, as a class member's type is."""
     body = ["struct %s%s" % (st.cpp, (" : public %s" % st.base) if st.base in STRUCTS else ""), "{"]
     if st.is_game:
         body[0] = "struct " + st.cpp.rsplit("::", 1)[-1]
         body.append('    UE_GAME_STRUCT("%s", "%s");' % (st.path, st.ue_name))
-        body += ["    %s %s%s;" % (rooted(t), n, " = " + st.inits[n] if n in st.inits else "") for t, n in st.fields]
+        body += ["    %s %s%s;" % (field(t), n, " = " + st.inits[n] if n in st.inits else "") for t, n in st.fields]
         body += hidden(['static constexpr const char* %s__UeName = "%s";' % (n, st.real[n]) for _, n in st.fields])
         body.append("};")
         return "\n".join(namespaced(st.cpp, body))
@@ -1447,7 +1449,7 @@ def map_subobjects(classes, by_name):
                     named = [(n, c) for n, c in fits if n == real]
                     held = getattr(o, "subobjects", {}).get(fname) if o is not k else None
                     shown = set(s.lower() for s in GAME_MEMBER_SUBOBJECTS.get((k.path + "." + k.ue_name, real.lower()), ()))
-                    fits = named or [(n, c) for n, c in fits if held and n == held.split(" ")[0]] \
+                    fits = named or [(n, c) for n, c in fits if held and n == held.rsplit(" ", 1)[0]] \
                         or [(n, c) for n, c in fits if n.lower() in shown]
                 if len(fits) == 1:
                     k.subobjects[fname] = "%s %s.%s" % (fits[0][0], fits[0][1].path, fits[0][1].ue_name)
@@ -2501,7 +2503,9 @@ def main():
                     place_struct(STRUCTS[d])
             mine = methods.get(st.cpp, {})
             typed.extend(method_types(mine))
-            body.append(emit_struct(st, conv_structs, mine, spell) + "\n")
+            if st.is_game:
+                referenced.update(c for t, _ in st.fields for c in class_refs(t))   # forward-declared below
+            body.append(emit_struct(st, conv_structs, mine, spell, rewrite) + "\n")
 
         for st in sorted((t for t in STRUCTS.values() if t.pkg == pkg), key=lambda t: t.cpp):
             place_struct(st)

@@ -52,6 +52,13 @@ class Tag5Tests(unittest.TestCase):
         self.assertEqual((tags[3]['inner'], tags[3]['value_type'], tags[3]['value']), ('NameProperty', 'IntProperty', b'\xcc'))
         self.assertEqual(tags.end, len(b))
 
+    def test_plain_byte_reads_enum_none(self):
+        # Foo: ByteProperty(0), size 1, no flags: a uint8 with no enum has no tree child, and reads as UE4 spells it
+        nm = self.NAMES + ['ByteProperty']
+        b = b'\x00' + n(nm, 'Foo') + n(nm, 'ByteProperty') + struct.pack('<i', 0) + struct.pack('<i', 1) + b'\x00\x07'
+        b += n(nm, 'None')
+        self.assertEqual(fake(b, nm).tags(0)[0]['enum'], 'None')
+
     def test_unversioned_header_has_no_tags(self):
         # fragments: skip 13 properties, last (0x010d), then the lazy-guid bool, as a UClass export of RC starts
         b = struct.pack('<H', 0x010d) + struct.pack('<i', 0)

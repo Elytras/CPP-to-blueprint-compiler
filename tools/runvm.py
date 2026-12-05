@@ -268,7 +268,9 @@ class VM:
                 if at - 0x20 not in s.mem:                  # raw memory, not an object's OuterPrivate (above)
                     size, read, _ = runscript.view_of(n.kids[0].val)
                     return read(at + ev(n.kids[1]) * size)
-            if o == 0x6B: return ev(n.kids[0])[ev(n.kids[1])]
+            if o == 0x6B:
+                arr = ev(n.kids[0])
+                return arr[runscript.checked(arr, ev(n.kids[1]))]
             if o == 0x69:                                   # SwitchValue, as runscript runs it: a miss is a script exception
                 if n.kids[0].op not in runscript.ADDRESSABLE:
                     raise SystemExit('vm: SwitchValue at mem %d: its index (op %02x) leaves no address' % (n.mem, n.kids[0].op))
@@ -344,7 +346,9 @@ class VM:
         def store(dest, v, ctx=me):
             if dest.op in (0, 0x48): env[local(dest)] = v
             elif dest.op == 1: ctx.vars[dest.val] = v; s.log.append(('set', ctx, dest.val))
-            elif dest.op == 0x6B: ev(dest.kids[0])[ev(dest.kids[1])] = v; s.log.append(('set', ctx, dest.kids[0].val))
+            elif dest.op == 0x6B:
+                arr = ev(dest.kids[0])
+                arr[runscript.checked(arr, ev(dest.kids[1]))] = v; s.log.append(('set', ctx, dest.kids[0].val))
             elif dest.op == 0x42:
                 if not isinstance(ev(dest.kids[0]), (dict, runscript.Slot, runscript.Free)): store(dest.kids[0], {})
                 ev(dest.kids[0])[dest.val] = v
@@ -365,7 +369,8 @@ class VM:
                     at += ev(dest.kids[1], ctx) * size
                     return lambda v: write(at, v)
             if dest.op == 0x6B:
-                arr, i = ev(dest.kids[0], ctx), ev(dest.kids[1], ctx)
+                arr = ev(dest.kids[0], ctx)
+                i = runscript.checked(arr, ev(dest.kids[1], ctx))
                 return lambda v: (arr.__setitem__(i, v), s.log.append(('set', ctx, dest.kids[0].val)))
             st = ev(dest.kids[0], ctx) if dest.op == 0x42 else None
             if isinstance(st, (dict, runscript.Slot, runscript.Free)): return lambda v: st.__setitem__(dest.val, v)
@@ -435,8 +440,12 @@ class VM:
             elif o == 0x31: store(n.kids[0], [ev(k) for k in n.kids[1:]])   # SetArray: the variable, emptied, then each element
             elif o in (0x39, 0x3B):                         # SetSet / SetMap, as runscript runs them
                 elems = [ev(k) for k in n.kids[1:]]
-                store(n.kids[0], dict(zip(elems[::2], elems[1::2])) if o == 0x3B else
-                      [e for i, e in enumerate(elems) if e not in elems[:i]])
+                v = {} if o == 0x3B else []                 # each Added: an equal one (FName / FString case) is replaced
+                if o == 0x3B:
+                    for k, x in zip(elems[::2], elems[1::2]): runscript._map_add(v, k, x)
+                else:
+                    for e in elems: runscript._set_add(v, e)
+                store(n.kids[0], v)
             elif o != 0xB: ev(n)
         raise SystemExit('vm: runaway loop in ' + fn)
 

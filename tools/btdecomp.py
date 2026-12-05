@@ -309,6 +309,9 @@ class Emitter:
             raw = v['']
             if name == 'GameplayTagContainer':
                 return 'FGameplayTagContainer({%s}, {})' % ', '.join('FGameplayTag(%s)' % B.cstring(t) for t in raw)
+            if name == 'Color':                          # cooked in memory order B, G, R, A; the constructor takes R, G, B, A
+                b_, g, r, a = raw
+                return '%s(%d, %d, %d, %d)' % (cpp, r, g, b_, a)
             return '%s(%s)' % (cpp, ', '.join(B.cfloat(x) if isinstance(x, float) else str(x) for x in raw))
         fields = s.api.fields.get(name, {})
         order = s.api.ctor_fields.get(name)

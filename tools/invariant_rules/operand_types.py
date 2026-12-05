@@ -253,11 +253,12 @@ _SDK = []
 
 
 def sdk():
-    """The SDK index, parsed once and cached beside the temp dir (keyed by the dump's build)."""
+    """The SDK index, parsed once and cached in the temp dir, keyed by the dump's folder and its contents (dump_key)."""
     if _SDK: return _SDK[0]
     if not SDK_DIR or not os.path.isdir(SDK_DIR):
         _SDK.append(None); return None
-    cache = os.path.join(tempfile.gettempdir(), 'typing_sdk2_%s.pickle' % re.sub(r'\W', '_', SDK_DIR)[-60:])
+    cache = os.path.join(tempfile.gettempdir(), 'typing_sdk2_%s_%s.pickle' % (re.sub(r'\W', '_', SDK_DIR)[-60:],
+                                                                              dump_key(SDK_DUMP)))
     try:
         idx = pickle.load(open(cache, 'rb'))
     except Exception:
@@ -793,7 +794,8 @@ def typing_literal_receiver(pkg):
                 for a in values(a0):
                     if a.op in LITERALS and judged(me, lit_fits(pkg, a, t)) is False:
                         yield i, 'op %02x at mem %d writes %r into %s (%r)' % (a.op, a.mem, LIT.get(a.op, a.op), where, t)
-                    if a.op in (0x65, 0x3D, 0x3F) and t is not None:
+                    # Element types only for a container slot: elsewhere lit_fits has reported the kind, and t.sub is a path.
+                    if a.op in (0x65, 0x3D, 0x3F) and t is not None and t.cls in ('ArrayProperty', 'SetProperty', 'MapProperty'):
                         tys, want = const_inner(pkg, a), (t.sub if isinstance(t.sub, tuple) else (t.sub,))
                         if tys and len(tys) == len(want) and judged(me, None if None in [same(x, y) for x, y in zip(tys, want)]
                                                                     else all(same(x, y) for x, y in zip(tys, want))) is False:

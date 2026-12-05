@@ -565,8 +565,7 @@ def _append(ev, store, a):
 def _union(ev, store, a):
     sets = [_made(ev, store, x, []) for x in a[:3]]
     sets[2].clear()                 # GenericSet_Union empties Result first, so an input that is Result reads empty
-    for v in sets[0] + sets[1]:
-        if v not in sets[2]: sets[2].append(copy.deepcopy(v))
+    for v in sets[0] + sets[1]: _set_add(sets[2], copy.deepcopy(v))
 
 
 def _set_filter(keep):
@@ -592,6 +591,19 @@ def _set(arr, i, v, size_to_fit):
     if 0 <= i < len(arr): arr[i] = copy.deepcopy(v)
 
 
+def _get(arr, i):
+    """Array_Get: out of range (negative included) GenericArray_Get logs and gives the inner type's default, here 0."""
+    return copy.deepcopy(arr[i]) if 0 <= i < len(arr) else 0
+
+
+def checked(arr, i):
+    """i, for an EX_ArrayGetByRef into arr: out of range the engine leaves no address (execArrayGetByRef), so the
+    oracle stops rather than let Python wrap a negative index or raise a bare IndexError."""
+    if isinstance(arr, list) and not 0 <= i < len(arr):
+        raise SystemExit('ArrayGetByRef index %d out of bounds (length %d)' % (i, len(arr)))
+    return i
+
+
 def _has(c, v):
     """Contains: an FName or FString compares case-insensitively, as its == does (and a cooked name that differs
     from an earlier one only in case is that one's entry)."""
@@ -603,6 +615,43 @@ def _find(c, v):
     """Find: the first index whose element equals v, as _has compares, else INDEX_NONE (TArray::Find)."""
     low = lambda x: x.lower() if isinstance(x, str) else x
     return next((i for i, x in enumerate(c) if low(x) == low(v)), -1)
+
+
+def _set_add(lst, v):
+    """FScriptSet::Add: an element equal to v (as _has compares) is rebuilt from v in its slot, so the last spelling
+    of an FName / FString wins and keeps the first one's place; else v goes last."""
+    i = _find(lst, v)
+    if i >= 0: lst[i] = v
+    else: lst.append(v)
+
+
+def _map_key(m, k):
+    """(found, the key of m equal to k as _has compares)."""
+    i = _find(list(m), k)
+    return (True, list(m)[i]) if i >= 0 else (False, None)
+
+
+def _map_add(m, k, v):
+    """Map_Add / a MapConst pair: FScriptMapHelper::AddPair replaces an equal key's whole element, spelling and value,
+    in its place."""
+    found, old = _map_key(m, k)
+    if not found: m[k] = v; return
+    items = [(k, v) if x == old else (x, y) for x, y in m.items()]
+    m.clear()
+    m.update(items)
+
+
+def _map_find(ev, store, a):
+    m = _made(ev, store, a[0], {})
+    found, k = _map_key(m, ev(a[1]))
+    store(a[2], m[k] if found else 0)
+    return found
+
+
+def _map_remove(m, k):
+    found, k = _map_key(m, k)
+    if found: del m[k]
+    return found
 
 
 class Slot:
@@ -681,16 +730,16 @@ CONTAINERS = {
     'Map_Length': lambda ev, store, a: len(_made(ev, store, a[0], {})),
     'Set_Length': lambda ev, store, a: len(_made(ev, store, a[0], [])),
     'Array_Add': lambda ev, store, a: (_made(ev, store, a[0], []).append(copy.deepcopy(ev(a[1]))), len(ev(a[0])) - 1)[1],
-    'Array_Get': lambda ev, store, a: store(a[2], copy.deepcopy(ev(a[0])[ev(a[1])])),
+    'Array_Get': lambda ev, store, a: store(a[2], _get(ev(a[0]) or [], ev(a[1]))),
     'Array_Append': _append,
     'Set_Union': _union,
     'Set_Difference': _set_filter(False),
     'Set_Intersection': _set_filter(True),
     'Set_ToArray': lambda ev, store, a: store(a[1], list(ev(a[0]) or [])),     # an unset set reads as 0
     'Map_Keys': lambda ev, store, a: store(a[1], list((ev(a[0]) or {}).keys())),
-    'Map_Find': lambda ev, store, a: (store(a[2], _made(ev, store, a[0], {}).get(ev(a[1]), 0)), ev(a[1]) in ev(a[0]))[1],
-    'Map_Add': lambda ev, store, a: _made(ev, store, a[0], {}).__setitem__(ev(a[1]), copy.deepcopy(ev(a[2]))),
-    'Map_Remove': lambda ev, store, a: _made(ev, store, a[0], {}).pop(ev(a[1]), None) is not None,
+    'Map_Find': _map_find,
+    'Map_Add': lambda ev, store, a: _map_add(_made(ev, store, a[0], {}), ev(a[1]), copy.deepcopy(ev(a[2]))),
+    'Map_Remove': lambda ev, store, a: _map_remove(_made(ev, store, a[0], {}), ev(a[1])),
     'Array_Clear': lambda ev, store, a: store(a[0], []),
     'Array_Resize': lambda ev, store, a: _resize(_made(ev, store, a[0], []), ev(a[1])),
     'Array_Set': lambda ev, store, a: _set(_made(ev, store, a[0], []), ev(a[1]), ev(a[2]), ev(a[3])),
@@ -810,7 +859,9 @@ def run(base, function, self_vars=None, **parms):
         if o == 0x6B and scratch_view(n.kids[0]):
             size, read, _ = view_of(n.kids[0].val)
             return read(ev(n.kids[0].kids[0])['Data'] + ev(n.kids[1]) * size)
-        if o == 0x6B: return ev(n.kids[0])[ev(n.kids[1])]
+        if o == 0x6B:
+            arr = ev(n.kids[0])
+            return arr[checked(arr, ev(n.kids[1]))]
         lib = library_of(base, n)                                    # or a library's static, in its own package
         if o in (0x1B, 0x45) or n.own or lib:                        # the class's own function: a frame of its own
             callee_base, fn = lib or (base, n.val)
@@ -865,7 +916,9 @@ def run(base, function, self_vars=None, **parms):
         elif dest.op in (0, 0x48): env[dest.val] = v
         elif dest.op == 1: self_vars[dest.val] = v
         elif dest.op == 0x6B and scratch_view(dest.kids[0]): locate(dest)(v)
-        elif dest.op == 0x6B: ev(dest.kids[0])[ev(dest.kids[1])] = v
+        elif dest.op == 0x6B:
+            arr = ev(dest.kids[0])
+            arr[checked(arr, ev(dest.kids[1]))] = v
         else: raise SystemExit('unsupported destination op %02x' % dest.op)
 
     def locate(dest):
@@ -884,7 +937,8 @@ def run(base, function, self_vars=None, **parms):
             at = ev(dest.kids[0].kids[0])['Data'] + ev(dest.kids[1]) * size
             return lambda v: write(at, v)
         if dest.op == 0x6B:
-            arr, i = ev(dest.kids[0]), ev(dest.kids[1])
+            arr = ev(dest.kids[0])
+            i = checked(arr, ev(dest.kids[1]))
             return lambda v: arr.__setitem__(i, copy.deepcopy(v))
         return lambda v: store(dest, v)
 
@@ -920,7 +974,11 @@ def run(base, function, self_vars=None, **parms):
             elems = [ev(e) for e in n.kids[1:]]
             if o != 0x31 and n.val != len(elems) // (2 if o == 0x3B else 1):
                 raise SystemExit('op %02x at mem %d says %d elements and has %d' % (o, n.mem, n.val, len(elems)))
-            v = dict(zip(elems[::2], elems[1::2])) if o == 0x3B else [e for i, e in enumerate(elems) if o == 0x31 or e not in elems[:i]]
+            v = {} if o == 0x3B else elems if o == 0x31 else []       # a set or map Adds each: an equal one is replaced
+            if o == 0x3B:
+                for k, x in zip(elems[::2], elems[1::2]): _map_add(v, k, x)
+            elif o == 0x39:
+                for e in elems: _set_add(v, e)
             store(n.kids[0], v)
         elif o in (0x1B, 0x45, 0x1C, 0x46, 0x68, 0x19, 0x1A): ev(n)
         elif o == 0x53: raise SystemExit('ran off the end of the script')
