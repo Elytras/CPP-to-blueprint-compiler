@@ -268,7 +268,9 @@ class VM:
                 if at - 0x20 not in s.mem:                  # raw memory, not an object's OuterPrivate (above)
                     size, read, _ = runscript.view_of(n.kids[0].val)
                     return read(at + ev(n.kids[1]) * size)
-            if o == 0x6B: return ev(n.kids[0])[ev(n.kids[1])]
+            if o == 0x6B:
+                arr = ev(n.kids[0])
+                return arr[runscript.checked(arr, ev(n.kids[1]))]
             if o == 0x69:                                   # SwitchValue, as runscript runs it: a miss is a script exception
                 if n.kids[0].op not in runscript.ADDRESSABLE:
                     raise SystemExit('vm: SwitchValue at mem %d: its index (op %02x) leaves no address' % (n.mem, n.kids[0].op))
@@ -344,7 +346,9 @@ class VM:
         def store(dest, v, ctx=me):
             if dest.op in (0, 0x48): env[local(dest)] = v
             elif dest.op == 1: ctx.vars[dest.val] = v; s.log.append(('set', ctx, dest.val))
-            elif dest.op == 0x6B: ev(dest.kids[0])[ev(dest.kids[1])] = v; s.log.append(('set', ctx, dest.kids[0].val))
+            elif dest.op == 0x6B:
+                arr = ev(dest.kids[0])
+                arr[runscript.checked(arr, ev(dest.kids[1]))] = v; s.log.append(('set', ctx, dest.kids[0].val))
             elif dest.op == 0x42:
                 if not isinstance(ev(dest.kids[0]), (dict, runscript.Slot, runscript.Free)): store(dest.kids[0], {})
                 ev(dest.kids[0])[dest.val] = v
@@ -365,7 +369,8 @@ class VM:
                     at += ev(dest.kids[1], ctx) * size
                     return lambda v: write(at, v)
             if dest.op == 0x6B:
-                arr, i = ev(dest.kids[0], ctx), ev(dest.kids[1], ctx)
+                arr = ev(dest.kids[0], ctx)
+                i = runscript.checked(arr, ev(dest.kids[1], ctx))
                 return lambda v: (arr.__setitem__(i, v), s.log.append(('set', ctx, dest.kids[0].val)))
             st = ev(dest.kids[0], ctx) if dest.op == 0x42 else None
             if isinstance(st, (dict, runscript.Slot, runscript.Free)): return lambda v: st.__setitem__(dest.val, v)

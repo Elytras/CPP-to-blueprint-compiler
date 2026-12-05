@@ -592,6 +592,19 @@ def _set(arr, i, v, size_to_fit):
     if 0 <= i < len(arr): arr[i] = copy.deepcopy(v)
 
 
+def _get(arr, i):
+    """Array_Get: out of range (negative included) GenericArray_Get logs and gives the inner type's default, here 0."""
+    return copy.deepcopy(arr[i]) if 0 <= i < len(arr) else 0
+
+
+def checked(arr, i):
+    """i, for an EX_ArrayGetByRef into arr: out of range the engine leaves no address (execArrayGetByRef), so the
+    oracle stops rather than let Python wrap a negative index or raise a bare IndexError."""
+    if isinstance(arr, list) and not 0 <= i < len(arr):
+        raise SystemExit('ArrayGetByRef index %d out of bounds (length %d)' % (i, len(arr)))
+    return i
+
+
 def _has(c, v):
     """Contains: an FName or FString compares case-insensitively, as its == does (and a cooked name that differs
     from an earlier one only in case is that one's entry)."""
@@ -681,7 +694,7 @@ CONTAINERS = {
     'Map_Length': lambda ev, store, a: len(_made(ev, store, a[0], {})),
     'Set_Length': lambda ev, store, a: len(_made(ev, store, a[0], [])),
     'Array_Add': lambda ev, store, a: (_made(ev, store, a[0], []).append(copy.deepcopy(ev(a[1]))), len(ev(a[0])) - 1)[1],
-    'Array_Get': lambda ev, store, a: store(a[2], copy.deepcopy(ev(a[0])[ev(a[1])])),
+    'Array_Get': lambda ev, store, a: store(a[2], _get(ev(a[0]) or [], ev(a[1]))),
     'Array_Append': _append,
     'Set_Union': _union,
     'Set_Difference': _set_filter(False),
@@ -810,7 +823,9 @@ def run(base, function, self_vars=None, **parms):
         if o == 0x6B and scratch_view(n.kids[0]):
             size, read, _ = view_of(n.kids[0].val)
             return read(ev(n.kids[0].kids[0])['Data'] + ev(n.kids[1]) * size)
-        if o == 0x6B: return ev(n.kids[0])[ev(n.kids[1])]
+        if o == 0x6B:
+            arr = ev(n.kids[0])
+            return arr[checked(arr, ev(n.kids[1]))]
         lib = library_of(base, n)                                    # or a library's static, in its own package
         if o in (0x1B, 0x45) or n.own or lib:                        # the class's own function: a frame of its own
             callee_base, fn = lib or (base, n.val)
@@ -865,7 +880,9 @@ def run(base, function, self_vars=None, **parms):
         elif dest.op in (0, 0x48): env[dest.val] = v
         elif dest.op == 1: self_vars[dest.val] = v
         elif dest.op == 0x6B and scratch_view(dest.kids[0]): locate(dest)(v)
-        elif dest.op == 0x6B: ev(dest.kids[0])[ev(dest.kids[1])] = v
+        elif dest.op == 0x6B:
+            arr = ev(dest.kids[0])
+            arr[checked(arr, ev(dest.kids[1]))] = v
         else: raise SystemExit('unsupported destination op %02x' % dest.op)
 
     def locate(dest):
@@ -884,7 +901,8 @@ def run(base, function, self_vars=None, **parms):
             at = ev(dest.kids[0].kids[0])['Data'] + ev(dest.kids[1]) * size
             return lambda v: write(at, v)
         if dest.op == 0x6B:
-            arr, i = ev(dest.kids[0]), ev(dest.kids[1])
+            arr = ev(dest.kids[0])
+            i = checked(arr, ev(dest.kids[1]))
             return lambda v: arr.__setitem__(i, copy.deepcopy(v))
         return lambda v: store(dest, v)
 
