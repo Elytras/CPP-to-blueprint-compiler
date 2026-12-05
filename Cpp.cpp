@@ -2427,7 +2427,9 @@ private:
     struct FAssetRead { bool bString = false, bName = false; FConstVal Num; std::string S, Shown; };
     bool AssetValueOf(const Json& E, FAssetRead& Out, bool bEdited = false);
     mutable std::string AssetValueWhy;                                  // why the last asset value read refused, if it did
-    std::map<const Json*, FAssetRead> AssetReads;                       // each value read, checked again after the edits
+    /* Each value read, checked again after the edits: by its asset and path, a copy of its expression (the node read may
+       be a temporary rewrite's, gone by then) and the value. */
+    std::map<std::string, std::pair<Json, FAssetRead>> AssetReads;
     std::map<std::string, FCookedPackage> ValuePackages;          // the game packages they were read from
     bool CheckAssetReads(std::string* Err);
     std::map<std::string, const Json*> TemplateOf;                     // an instantiation's decl id -> its FunctionTemplateDecl
@@ -19357,7 +19359,7 @@ bool FCompiler::AssetValueOf(const Json& E, FAssetRead& Out, bool bEdited)
         Out.S = Value.S;
     }
     else return Refuse("the game's value does not read as a " + LT);
-    if (!bEdited && AssetReads.emplace(&E, Out).second)
+    if (!bEdited && AssetReads.try_emplace(Path->second + "|" + Shown, E, Out).second)
     {
         char Num[32];
         snprintf(Num, sizeof Num, Out.Num.bFloat ? "%.9g" : "%.0f", Out.Num.Num());
@@ -19372,11 +19374,12 @@ bool FCompiler::AssetValueOf(const Json& E, FAssetRead& Out, bool bEdited)
    compiled in as the old one. */
 bool FCompiler::CheckAssetReads(std::string* Err)
 {
-    for (const auto& [E, Was] : AssetReads)
+    for (const auto& [Key, Read] : AssetReads)
     {
+        const auto& [E, Was] = Read;
         FAssetRead Now;
         AssetValueWhy.clear();
-        if (!AssetValueOf(*E, Now, /*bEdited=*/true)) { *Err = AssetValueWhy; return false; }
+        if (!AssetValueOf(E, Now, /*bEdited=*/true)) { *Err = AssetValueWhy; return false; }
         if (Now.S != Was.S || Now.Num.Num() != Was.Num.Num())
         {
             *Err = Was.Shown + ": this mod's edit changes the value read when the mod is built, and the game loads the edited "

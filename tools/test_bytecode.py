@@ -6354,6 +6354,10 @@ def asset_values():
             ('float', 'bool F() { return MD_Plain.Next == nullptr; }', 'MD_Plain.Next: only a number, a bool, an enum'),
             ('float', 'float F() { return MD_Plain.Health; }\n};\nUE_ASSET_EDIT(MD_Plain) {.Health = 7.0f};\nclass B : public AActor {',
              "MD_Plain.Health: this mod's edit changes the value read when the mod is built"),
+            # read in an `if (init; cond)`, lowered from a temporary copy of the statement: checked again all the same
+            ('float', 'int32 F() { if (int32 N = 1; MD_Plain.Health > 2.f) return N; return 0; }\n};\n'
+                      'UE_ASSET_EDIT(MD_Plain) {.Health = 7.0f};\nclass B : public AActor {',
+             "MD_Plain.Health: this mod's edit changes the value read when the mod is built"),
             ('int32', 'int32 F() { return MD_Plain.Health; }',
              'the game\'s package holds a FloatProperty there, where UeApi declares a IntProperty')):
         with tempfile.TemporaryDirectory() as tmp:
