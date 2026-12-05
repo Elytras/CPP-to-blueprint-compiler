@@ -66,6 +66,29 @@ class Tag5Tests(unittest.TestCase):
         self.assertEqual((list(tags), tags.end), ([], 2))
 
 
+class AutoRtfmTests(unittest.TestCase):
+    """uasset.W5 decodes 5.6's AutoRTFM tokens (ScriptSerialization.h 648-665) and EX_BitFieldConst exactly, on disk and in
+    memory. No shipped RogueCore script holds AutoRTFM (`uasset.py ops`, DESIGN.md S40), so the bytes are hand-made."""
+    def test_transaction_walks_to_its_stop_token(self):
+        nm = ['None', 'bFlag']
+        prop = struct.pack('<i', 1) + n(nm, 'bFlag') + struct.pack('<i', 0)       # an FFieldPath: one segment, no owner
+        b = (b'\x70' + struct.pack('<iI', 7, 99)                                  # EX_AutoRtfmTransact id 7, code offset
+             + b'\x72\x27'                                                        # EX_AutoRtfmAbortIfNot EX_True
+             + b'\x11' + prop + b'\x01'                                           # EX_BitFieldConst bFlag = 1
+             + b'\x71' + struct.pack('<ib', 7, 1)                                 # EX_AutoRtfmStopTransact id 7, AbortingExit
+             + b'\x04\x0b\x53')                                                   # EX_Return EX_Nothing, EX_EndOfScript
+        pkg = fake(b, nm)
+        pkg.dumps_imports, pkg.dumps_exports = [], []
+        w = invariants.Walk5(b, 0, pkg)
+        while w.o < len(b): w.expr()
+        top = w.stack[0].kids
+        self.assertEqual([t.op for t in top], [0x70, 0x04, 0x53])
+        self.assertEqual([k.op for k in top[0].kids], [0x72, 0x11, 0x71])
+        self.assertEqual([k.size for k in top[0].kids], [2, 1 + 8 + 1, 1 + 4 + 1])  # an FProperty* is 8 bytes in memory
+        self.assertEqual((top[0].size, w.mem), (9 + 2 + 10 + 6, 9 + 2 + 10 + 6 + 3))
+        self.assertEqual(w.o, len(b))
+
+
 class RunscriptMathTests(unittest.TestCase):
     def test_runscript_evaluates_ue5_double_math(self):
         import runscript
@@ -108,6 +131,14 @@ class RcPackagesTests(unittest.TestCase):
         self.assertIn('unversioned properties', out.getvalue())
         self.assertIn('SuperStruct', out.getvalue())
         self.assertIn('consumed', out.getvalue())
+
+    def test_ops_walks_every_ai_script_exactly(self):
+        # `uasset.py ops` over the AI folder: every script reaches both header sizes, none holds a rare UE5 token
+        import contextlib, io, uasset
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            uasset.main(['ops', RC + '/AI', '--ops=0c,11,4a,70,71,72', '--jobs=1'])
+        self.assertRegex(out.getvalue().splitlines()[-2], r'[1-9]\d* script function\(s\) walked, 0 failed; 0 hit\(s\)$')
 
 
 if __name__ == '__main__':
