@@ -144,5 +144,28 @@ class ZeroStructTests(unittest.TestCase):
         self.assertEqual(ops.count(0x1E), 4, ops)           # EX_FloatConst, one per member
 
 
+@unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
+class ModStructOffsetTests(unittest.TestCase):
+    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
+                           'UE_MOD_PACKAGE("/Game/_ElytrasMods/MineRc");',
+                           'struct FMine {', '  UE_STRUCT;', '  float A;', '  int32 B;', '};',
+                           'class MineRc : public UObject {', 'public:',
+                           '  int64 AddrOfB(FMine* P) { return (int64)&P->B; }', '};', ''])
+
+    def test_a_member_after_a_mod_structs_float_sits_past_its_double(self):
+        # a mod struct's float is an 8-byte DoubleProperty on UE5, so B is 8 bytes in, as StructLayout lays it out
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, 'src'))
+        src = os.path.join(out, 'src', 'MineRc.cpp')
+        open(src, 'w').write(self.SOURCE)
+        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'MineRc.uasset'), recursive=True)[0][:-7])
+        fn = pkg.find('AddrOfB')
+        offsets = [struct.unpack_from('<q', pkg.blob(fn), m.disk + 1)[0] for n in pkg.script(fn) for m in n.walk()
+                   if m.op == 0x35]                         # EX_Int64Const: P + the member's offset
+        self.assertEqual(offsets, [8])
+
+
 if __name__ == '__main__':
     unittest.main()

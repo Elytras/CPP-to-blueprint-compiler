@@ -21299,16 +21299,21 @@ bool FCompiler::MemberOffset(const std::string& StructType, const std::string& M
     const std::string T = StripTypeKeywords(StructType);
     std::vector<std::pair<std::string, std::string>> Fields;     // (type, name)
     int32 GameSize = -1;
+    const FRecord* Mod = nullptr;       // a mod struct: laid out as StructLayout does it
     if (auto S = Structs.find(T); S != Structs.end()) { Fields = S->second.Fields; GameSize = S->second.Size; }
     else if (const FRecord* R = Find(T); R && R->bIsStruct)
+    {
         for (const Json* F : R->Fields) Fields.emplace_back(TypeOf(*F), Name(*F));
+        if (!R->IsNative()) Mod = R;
+    }
     else { *Err = "TODO: the address of a member of " + T + ", which is not a struct"; return false; }
     int32 At = 0, MaxAlign = 1, Found = -1;
     for (const auto& [Type, Name] : Fields)
     {
         int32 Size = 0, Align = 1;
         if (!LayoutOf(Type, &Size, &Align, Err)) return false;
-        At = (At + Align - 1) / Align * Align;
+        if (Mod && IsUE5() && StripTypeKeywords(Type) == "float") Size = Align = 8;     // S40: a DoubleProperty
+        At =(At + Align - 1) / Align * Align;
         if (Name == Member) Found = At;
         At += Size;
         MaxAlign = std::max(MaxAlign, Align);
