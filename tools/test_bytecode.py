@@ -7669,6 +7669,109 @@ def do_once_kept():
     print('ok  DoOnceKept: bpdecomp writes a DoOnce flag the ubergraph frame held as a static; the gate survives calls')
 
 
+def bpdecomp_negate():
+    """negate() writes the opposite of an if or while condition as bpdecomp prints it. `X != nullptr` becomes
+    `X == nullptr` only when X is a single operand: a condition joined by && or ||, or a ?:, is negated whole, not by
+    flipping its last test (c140614f)."""
+    import bpdecomp_body
+    for cond, want in (('A && X != nullptr', '!(A && X != nullptr)'),
+                       ('A || X != nullptr', '!(A || X != nullptr)'),
+                       ('A ? X : Y != nullptr', '!(A ? X : Y != nullptr)'),
+                       ('X != nullptr', 'X == nullptr'),
+                       ('Self->Foo.Bar != nullptr', 'Self->Foo.Bar == nullptr')):
+        got = bpdecomp_body.negate(cond)
+        assert got == want, 'negate(%r) is %r, not %r' % (cond, got, want)
+    print('ok  bpdecomp negate: `X != nullptr` flips alone, a condition joined by &&, || or ?: is negated whole')
+
+
+def bpdecomp_transform_rotator():
+    """An EX_TransformConst holds a quaternion; bpdecomp writes it back as the FRotator it came from, with
+    FQuat::Rotator's signs (7d994114). Each rotator is made a quaternion as FRotator::Quaternion does (Cpp.cpp's
+    ToQuat), and must come back unchanged: a pitch or roll alone, and all three."""
+    import math, types, bpdecomp_body
+    def quat(p, y, r):
+        sp, sy, sr = (math.sin(math.radians(a) / 2) for a in (p, y, r))
+        cp, cy, cr = (math.cos(math.radians(a) / 2) for a in (p, y, r))
+        return [cr * sp * sy - sr * cp * cy, -cr * sp * cy - sr * cp * sy, cr * cp * sy - sr * sp * cy,
+                cr * cp * cy + sr * sp * sy]
+    for rot in ((30.0, 0.0, 0.0), (0.0, 0.0, 30.0), (10.0, 20.0, 30.0)):
+        # the operand as the bytecode holds it: the opcode, then rotation, translation and scale as floats
+        body = types.SimpleNamespace(blob=bytes([0x2B]) + struct.pack('<10f', *(quat(*rot) + [1, 2, 3, 1, 1, 1])))
+        body.f32 = lambda n, k=0: bpdecomp_body.Body.f32(body, n, k)
+        text = bpdecomp_body.Body.transform_const(body, types.SimpleNamespace(disk=0)).text
+        got = [float(v.rstrip('f')) for v in re.search(r'FRotator\(([^)]*)\)', text).group(1).split(', ')]
+        assert all(abs(g - w) < 1e-3 for g, w in zip(got, rot)), 'FRotator%r comes back as %s' % (rot, text)
+    print('ok  bpdecomp transform constants: FRotator(30,0,0), (0,0,30) and (10,20,30) come back unchanged')
+
+
+def bpdecomp_select_index_call():
+    """A Select (EX_SwitchValue) evaluates its index once. bpdecomp prints it as a chain of `index == key ? value :`,
+    one test per case, so a call folded into the index would run once per case (c0d1a271): the editor's temporary
+    that holds the call stays a local, read by each test. Shown on a synthetic statement list, the fold that bpdecomp
+    runs over every function: `Index = RandomIntegerInRange(0, 3); Out = Select(Index, ...)`. A plain local still
+    folds into the index, and the call still folds where it runs once. With --game, also the game's ENE_ShootingPlant,
+    whose hit reaction picks one of four animations by `RandomIntegerInRange(0, 3)`."""
+    import bpdecomp_body, invariants
+
+    def node(op, *kids, var=None):
+        n = invariants.Node(op, 0, 0)
+        n.kids = list(kids)
+        if var: n.ops = [('prop', [var], 'SelectIndexCall')]
+        return n
+
+    class Fx:   # RandomIntegerInRange is BlueprintPure: only the Select guard keeps it out of the index
+        def is_param(s, body, name): return False
+        def is_pure_call(s, body, x): return True
+        def is_out_arg(s, body, call, at): return False
+        def container_target(s, body, call, at): return False
+
+    class Stub(bpdecomp_body.Body):
+        def __init__(s): s.fx, s.frame = Fx(), {}
+
+    def calls(tree): return sum(x.op in bpdecomp_body.CALLS for _, root in tree for x in bpdecomp_body.walk(root))
+
+    def select(index):
+        return node(0x69, index, node(0x1D), node(0x1D), node(0x1D), node(0x1D), node(0x1D))
+
+    def random(): return node(0x68, node(0x1D), node(0x1D))
+
+    # the call into the index: kept apart
+    tree = [(0, node(0x0F, node(0x00, var='Index'), random())),
+            (1, node(0x0F, node(0x00, var='Out'), select(node(0x00, var='Index'))))]
+    Stub().fold(tree)
+    assert len(tree) == 2 and calls(tree) == 1 and tree[1][1].kids[1].kids[0].op == 0x00, \
+        'a call was folded into a Select\'s index'
+    # a plain local into the index: folded
+    tree = [(0, node(0x0F, node(0x00, var='Index'), node(0x00, var='Other'))),
+            (1, node(0x0F, node(0x00, var='Out'), select(node(0x00, var='Index'))))]
+    Stub().fold(tree)
+    assert len(tree) == 1, 'a plain local was not folded into a Select\'s index'
+    # the call into an argument, which runs once: folded
+    tree = [(0, node(0x0F, node(0x00, var='Index'), random())),
+            (1, node(0x0F, node(0x00, var='Out'), node(0x68, node(0x00, var='Index'))))]
+    Stub().fold(tree)
+    assert len(tree) == 1 and calls(tree) == 2, 'a call was not folded into the argument that reads it once'
+
+    if GAME and os.path.exists(os.path.join(GAME, 'Enemies', 'ShootingPlant', 'ENE_ShootingPlant.uasset')):
+        dec = tempfile.mkdtemp()
+        try:
+            proc = subprocess.run([sys.executable, '-I', '-c',
+                                   'import sys; sys.path.insert(0, %r); import bpdecomp_model; '
+                                   'bpdecomp_model.Api.__init__.__defaults__ = (%r,); import bpdecomp_emit; '
+                                   'bpdecomp_emit.main()' % (HERE, os.path.abspath(UEAPI)), GAME, dec,
+                                   '--mod', '/Game/Enemies/ShootingPlant=SP'], capture_output=True, text=True)
+            path = os.path.join(dec, 'SP', 'ENE_ShootingPlant.cpp')
+            assert os.path.exists(path), proc.stdout[-2000:] + proc.stderr[-2000:]
+            text = open(path, encoding='utf-8-sig').read()
+            n = text.count('UKismetMathLibrary::RandomIntegerInRange(0, 3)')
+            assert n == 1, 'ENE_ShootingPlant draws its hit animation %d times' % n
+        finally:
+            shutil.rmtree(dec, ignore_errors=True)
+        print('ok  bpdecomp Select index: a call stays out of the index; ENE_ShootingPlant draws its hit animation once')
+    else:
+        print('ok  bpdecomp Select index: a call stays out of the index (ENE_ShootingPlant skipped: needs --game)')
+
+
 def await_runs():
     """AsyncTest with its proxies faked: what is bound to which dispatcher, when Activate runs, what a broadcast does."""
     made, activated = [], []
@@ -8048,6 +8151,9 @@ latent_links()
 latent_on_object()
 static_locals()
 do_once_kept()
+bpdecomp_negate()
+bpdecomp_transform_rotator()
+bpdecomp_select_index_call()
 await_runs()
 await_values()
 delegate_targets()

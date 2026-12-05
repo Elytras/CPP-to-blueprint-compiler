@@ -336,9 +336,19 @@ class Body:
         sc = [s.f32(n, 7 + k) for k in range(3)]
         import math
         x, y, z, w = q
-        pitch = math.degrees(math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))))
+        # FQuat::Rotator, as Cpp.cpp's ToRotator writes it, gimbal-lock branches included
+        test = z * x - w * y
         yaw = math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
-        roll = math.degrees(math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
+        def normalize(a):
+            a = math.fmod(a, 360.0)
+            if a < 0: a += 360
+            return a - 360 if a > 180 else a
+        if test < -0.4999995: pitch, roll = -90.0, normalize(-yaw - 2 * math.degrees(math.atan2(x, w)))
+        elif test > 0.4999995: pitch, roll = 90.0, normalize(yaw - 2 * math.degrees(math.atan2(x, w)))
+        else:
+            pitch = math.degrees(math.asin(2 * test))
+            roll = math.degrees(math.atan2(-2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
+        pitch, yaw, roll = pitch + 0.0, yaw + 0.0, roll + 0.0
         return E('UKismetMathLibrary::MakeTransform(FVector(%s), FRotator(%s), FVector(%s))' % (
             ', '.join(map(cfloat, t)), ', '.join(map(cfloat, (pitch, yaw, roll))), ', '.join(map(cfloat, sc))))
 
@@ -674,14 +684,16 @@ class Body:
         """Puts src where root reads the variable key, if nothing root runs before that read has an effect src could
         see or that could see src run earlier. False (root unchanged) otherwise."""
         order = []
-        def visit(x, parent, at):
-            order.append((x, parent, at))
-            for j, k in enumerate(x.kids): visit(k, x, j)
-        visit(root, None, None)
+        def visit(x, parent, at, in_index):
+            order.append((x, parent, at, in_index))
+            for j, k in enumerate(x.kids): visit(k, x, j, in_index or (x.op == 0x69 and j == 0))
+        visit(root, None, None, False)
         src_calls = any(x.op in CALLS and not s.fx.is_pure_call(s, x) for x in walk(src))
-        for x, parent, at in order:
+        for x, parent, at, in_index in order:
             if x.op in (0x00, 0x48) and var_name(x) == key:
                 if parent is None: return False
+                # switch_value writes its index once per case: a call there would run once per case
+                if in_index and any(y.op in CALLS for y in walk(src)): return False
                 if parent.op in LETS and at == 0: return False            # written, not read
                 if parent.op in CALLS and s.fx.is_out_arg(s, parent, at): return False
                 if parent.op in (0x31, 0x39, 0x3B) and at == 0: return False
@@ -717,7 +729,10 @@ def negate(c):
     if c.startswith('!') and re.fullmatch(r'!\w+', c): return c[1:]
     if c.startswith('!(') and c.endswith(')') and balanced(c[2:-1]): return c[2:-1]
     m = re.fullmatch(r'(.*) != nullptr', c)
-    if m and balanced(m.group(1)): return '%s == nullptr' % m.group(1)
+    if m:   # only a plain operand: `A && X != nullptr` must become !(...), not `A && X == nullptr`
+        x = m.group(1)
+        if re.fullmatch(r'[\w.\->\[\]:]+', x) or (x.startswith('(') and x.endswith(')') and balanced(x[1:-1])):
+            return '%s == nullptr' % x
     if re.fullmatch(r'[\w.\->\[\]]+', c) and balanced(c): return '!' + c
     return '!(%s)' % c
 
