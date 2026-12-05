@@ -717,7 +717,10 @@ def negate(c):
     if c.startswith('!') and re.fullmatch(r'!\w+', c): return c[1:]
     if c.startswith('!(') and c.endswith(')') and balanced(c[2:-1]): return c[2:-1]
     m = re.fullmatch(r'(.*) != nullptr', c)
-    if m and balanced(m.group(1)): return '%s == nullptr' % m.group(1)
+    if m:   # only a plain operand: `A && X != nullptr` must become !(...), not `A && X == nullptr`
+        x = m.group(1)
+        if re.fullmatch(r'[\w.\->\[\]:]+', x) or (x.startswith('(') and x.endswith(')') and balanced(x[1:-1])):
+            return '%s == nullptr' % x
     if re.fullmatch(r'[\w.\->\[\]]+', c) and balanced(c): return '!' + c
     return '!(%s)' % c
 
