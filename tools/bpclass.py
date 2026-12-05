@@ -55,9 +55,10 @@ def rel(path):
 
 
 def walk():
-    """(folder, its .h/.cpp files) for every folder of BpMods, parents first, the build output and dumps left out."""
+    """(folder, its .h/.cpp files) for every folder of BpMods, parents first, the build output and dumps left out
+    at any depth (a game's own `RC/UeApi` is thousands of generated headers)."""
     for root, dirs, files in os.walk(BP):
-        dirs[:] = sorted((d for d in dirs if root != BP or d not in ("build", "out") + GENERATED), key=str.lower)
+        dirs[:] = sorted((d for d in dirs if d not in ("build", "out", "__pycache__") + GENERATED), key=str.lower)
         yield root, [os.path.join(root, f) for f in sorted(files, key=str.lower) if f.endswith((".h", ".cpp"))]
 
 
