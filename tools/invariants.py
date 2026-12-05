@@ -218,7 +218,7 @@ class Package:
             t['index'] = r.i32() if flags & 1 else 0
             if kind == 'StructProperty' and kids: t['struct'] = kids[0][0]; t['struct_guid'] = b''
             elif kind == 'BoolProperty': t['bool'] = 1 if flags & 0x10 else 0
-            elif kind in ('ByteProperty', 'EnumProperty') and kids: t['enum'] = kids[0][0]
+            elif kind in ('ByteProperty', 'EnumProperty'): t['enum'] = kids[0][0] if kids else 'None'  # a plain byte: UE4's spelling
             elif kind in ('ArrayProperty', 'SetProperty') and kids:
                 t['inner'] = kids[0][0]
                 if kids[0][1]: t['enum' if kids[0][0] in ('EnumProperty', 'ByteProperty') else 'struct'] = kids[0][1][0][0]
