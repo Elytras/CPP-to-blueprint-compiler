@@ -1447,7 +1447,7 @@ def map_subobjects(classes, by_name):
                     named = [(n, c) for n, c in fits if n == real]
                     held = getattr(o, "subobjects", {}).get(fname) if o is not k else None
                     shown = set(s.lower() for s in GAME_MEMBER_SUBOBJECTS.get((k.path + "." + k.ue_name, real.lower()), ()))
-                    fits = named or [(n, c) for n, c in fits if held and n == held.split(" ")[0]] \
+                    fits = named or [(n, c) for n, c in fits if held and n == held.rsplit(" ", 1)[0]] \
                         or [(n, c) for n, c in fits if n.lower() in shown]
                 if len(fits) == 1:
                     k.subobjects[fname] = "%s %s.%s" % (fits[0][0], fits[0][1].path, fits[0][1].ue_name)
