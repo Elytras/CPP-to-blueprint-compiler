@@ -15438,7 +15438,8 @@ def widget_tree():
             top='class UWtOther : public UUserWidget {\npublic:\n  FText Get() const { return FText("x"); }\n};\n', base='UUserWidget')
 
     # A class spelled through a namespace alias, which clang keeps as written (`Kt::UPane *`): another mod's widget, the
-    # game's, through an alias of an alias, and another mod's component, each the class its namespace holds.
+    # game's, through an alias of an alias, and another mod's component, each the class its namespace holds. Kit_Ui's
+    # spelling is one character shorter than the class's own (`Kit::Ui::UPart`), which once threw out of the leaf lookup.
     with tempfile.TemporaryDirectory() as tmp:
         head = '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\n#include "UeApi/UMG.h"\n'
         files = {
@@ -15447,11 +15448,13 @@ def widget_tree():
             'Owner/Owner.cpp': '#include "Panes.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/Owner");\n',
             'User/User.cpp': '#include "../Owner/Panes.h"\n#include "UeApi/Game/UI_CurvedCanvas.h"\n'
                              'UE_MOD_PACKAGE("/Game/_ElytrasMods/User");\n'
-                             'namespace Kt = ::Kit::Ui;\nnamespace Gui = ::Game::UI::Global_UI_Elements;\nnamespace Gui2 = Gui;\n'
+                             'namespace Kt = ::Kit::Ui;\nnamespace Kit_Ui = ::Kit::Ui;\n'
+                             'namespace Gui = ::Game::UI::Global_UI_Elements;\nnamespace Gui2 = Gui;\n'
                              'class UWtAliased : public UUserWidget {\npublic:\n  UE_WIDGET(UCanvasPanel, Root);\n'
                              '  UE_WIDGET(Kt::UPane, Pane);\n  UE_WIDGET(Gui2::UI_CurvedCanvas, Curve);\n'
                              '  UWtAliased() { Root->AddChildToCanvas(Pane); Root->AddChildToCanvas(Curve); }\n};\n'
-                             'class AAliased : public AActor {\npublic:\n  UE_COMPONENT(Kt::UPart, Part);\n};\n'}
+                             'class AAliased : public AActor {\npublic:\n  UE_COMPONENT(Kt::UPart, Part);\n'
+                             '  UE_COMPONENT(Kit_Ui::UPart, Near);\n};\n'}
         for name, text in files.items():
             os.makedirs(os.path.join(tmp, os.path.dirname(name)), exist_ok=True)
             with open(os.path.join(tmp, name), 'w', encoding='utf-8') as f: f.write(text)

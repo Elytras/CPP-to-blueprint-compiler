@@ -2811,7 +2811,7 @@ private:
         /* `Turrets::Gun`: clang spells a type as the source did, qualified as far as its namespace needs. */
         // ponytail: only a leaf one record has (Bare); a shared leaf would need a suffix scan of Records.
         if (const size_t Colon = CppName.rfind("::"); Colon != std::string::npos && Colon > 0)
-            if (auto L = Bare.find(CppName.substr(Colon + 2)); L != Bare.end() && L->second.size() > CppName.size()
+            if (auto L = Bare.find(CppName.substr(Colon + 2)); L != Bare.end() && L->second.size() >= CppName.size() + 2
                 && L->second.compare(L->second.size() - CppName.size() - 2, std::string::npos, "::" + CppName) == 0)
                 if (It = Records.find(L->second); It != Records.end()) return &It->second;
         /* `using Gun_C = Game::Weapons::Rifles::Gun_C;` - how a mod names a class two
