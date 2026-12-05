@@ -1730,6 +1730,7 @@ Notes:
 |---|---|---|
 | <a id="switch.switch-code"></a>`switch (Code)` on an int32, uint8, bool or enum | A jump table: the value is evaluated once into a local, one Select on it (EX_SwitchValue) picks the code offset of the matching case, and one jump (EX_ComputedJump) goes there. The case bodies are compiled in source order, so fallthrough, `[[fallthrough]]`, `default` in any position, `break` and `continue` behave as in C++. | Yes |
 | <a id="switch.switch-id"></a>`switch (Id)` on an int64 | The same jump table, comparing all 64 bits. | Yes |
+| <a id="switch.switch-uint64-x"></a>`switch (uint64(X))` with `case 0xFFFFFFFFFFFFFFFFull:` or an enumerator of `enum E : unsigned long long` | The int64 jump table: a case value or enumerator past INT64_MAX is its bits, so this case is -1. | Yes |
 | <a id="switch.switch-int32-k-v-1"></a>`switch (int32 K = V + 1; K)` | An init-statement or a declaring condition runs once, then the plain switch. | Yes |
 | <a id="switch.switch-ue-name-switch-kind"></a>`switch (UE_NAME_SWITCH(Kind))` | The editor's Switch on Name, shown below. | Yes |
 | <a id="switch.case-1-3"></a>`case 1 ... 3:` | GNU case ranges are refused ("unimplemented statement IntegerLiteral"). List the cases. | Refused |

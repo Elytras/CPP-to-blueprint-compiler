@@ -3635,7 +3635,13 @@ bool FCompiler::Collect(std::string* Err)
                 const Json* V = First(C);
                 /* Values past int's range are converted to the enum's wider type around the ConstantExpr. */
                 while (V && !V->contains("value") && Kind(*V) == "ImplicitCastExpr") V = First(*V);
-                if (V && V->contains("value")) Next = std::stoll((*V)["value"].get<std::string>());
+                if (V && V->contains("value"))
+                {
+                    /* A uint64 enumerator past INT64_MAX is dumped unsigned: its bits, as FoldConst keeps them. */
+                    const std::string S = (*V)["value"].get<std::string>();
+                    Next = !S.empty() && S[0] == '-' ? std::strtoll(S.c_str(), nullptr, 10)
+                                                     : int64(std::strtoull(S.c_str(), nullptr, 10));
+                }
                 Mine.push_back({ Name(C), Next });
                 EnumValues[C.value("id", std::string())] = Next++;
             });
@@ -12704,7 +12710,9 @@ bool FCompiler::LowerBody(const Json& Body, FBlueprintClass& BP, std::vector<FSt
                     if (!Value || !Value->contains("value") || N->value("hasRange", false))
                     { *Err = "a `case` needs one constant value"; return false; }
                     FArgIR Const;
-                    const int64 V = std::stoll((*Value)["value"].get<std::string>());
+                    const std::string VS = (*Value)["value"].get<std::string>();   // a uint64 case past INT64_MAX: its bits
+                    const int64 V = !VS.empty() && VS[0] == '-' ? std::strtoll(VS.c_str(), nullptr, 10)
+                                                                : int64(std::strtoull(VS.c_str(), nullptr, 10));
                     if (bName)
                     {
                         Const.K = FArgIR::Name;

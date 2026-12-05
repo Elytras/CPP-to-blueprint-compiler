@@ -18788,8 +18788,10 @@ def unsigned64():
     proves('bitwise-operators-and.uint64-a-3')
     check('Unsigned64', 'Div', lambda A: A // 3, [dict(A=a) for a in (0, 9, 10, 2**62)])
     assert 'Unsigned64::Div: an unsigned 64-bit `/` runs as a signed division' in LOGS['Unsigned64'], LOGS['Unsigned64']
+    proves('switch.switch-uint64-x')
+    check('Unsigned64', 'Pick', lambda X: {-1: 1, -2**63: 2, 5: 3}.get(X, 0), [dict(X=x) for x in vals])
     print('ok  Unsigned64: a uint64 value shifts zeros in from the top and orders above every smaller one, past INT64_MAX '
-          'too; its division runs signed and says so')
+          'too; its division runs signed and says so; a uint64 case or enumerator past INT64_MAX is its bits')
 
 
 unsigned64()

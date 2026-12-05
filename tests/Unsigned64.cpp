@@ -5,7 +5,10 @@
 UE_MOD_PACKAGE("/Game/_ElytrasMods/Unsigned64");
 
 /* A uint64 value in code: REFERENCE.md#bitwise-operators-and.uint64-x-4. Blueprint's int64 is signed and a uint64 is its bits, so a
-   right shift and an order comparison take the unsigned forms. */
+   right shift and an order comparison take the unsigned forms. An enumerator or a case past INT64_MAX is its bits too:
+   REFERENCE.md#switch.switch-uint64-x. */
+enum EU64Mask : unsigned long long { U64All = 0xFFFFFFFFFFFFFFFFull };
+
 class Unsigned64 : public AActor {
 public:
   int64 Shr(int64 X) { return int64(uint64(X) >> 4); }
@@ -19,4 +22,12 @@ public:
   bool Same(int64 A, int64 B) { return uint64(A) == uint64(B); }
   int64 Div(int64 A) { return int64(uint64(A) / 3); } // warns: a signed division
   int64 Signed(int64 X) { return X >> 4; } // unchanged: floors
+  int32 Pick(int64 X) {
+    switch (uint64(X)) {
+    case U64All: return 1;
+    case 0x8000000000000000ull: return 2;
+    case 5: return 3;
+    default: return 0;
+    }
+  }
 };
