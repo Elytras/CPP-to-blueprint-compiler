@@ -551,6 +551,29 @@ def struct_defaults(content, path):
 UNVERSIONED = None      # an unversioned.Decoder over the dump's usmap, for a UE5 game's own packages (main, --game)
 
 
+def unversioned_decoder(usmap, content):
+    """(the Decoder for UNVERSIONED or None, what main prints) for the dump's usmap and the game's extracted Content.
+    None where there is no usmap, it does not read (a zstd one needs Python 3.14), or the extract is known to be of
+    another build: a usmap of another build can read cleanly under the wrong names (unversioned.build_check), and a
+    wrong component-member join is worse than none. An extract with no build stamp is read, with a warning."""
+    import unversioned
+    if not usmap:
+        return None, "no usmap beside the dump, so no CDO values or struct defaults"
+    same, why = unversioned.build_check(content, usmap)
+    if same is False:
+        return None, ("NOT READ: %s. A usmap of another build can name values wrongly: re-extract (pak.py extract) "
+                      "or re-dump so the two are of one build. No CDO values or struct defaults" % why)
+    try:
+        dec = unversioned.Decoder(unversioned.Usmap(usmap))
+    except (ImportError, ValueError, OSError) as e:
+        return None, ("%s unreadable (%s; a zstd usmap needs Python 3.14), so no CDO values or struct defaults"
+                      % (usmap, e))
+    if same is None:
+        return dec, ("%s. WARNING: %s, so whether it is the usmap's build is unknown, and a usmap of another build can "
+                     "name values wrongly" % (usmap, why))
+    return dec, "%s (%s, as the extract)" % (usmap, why)
+
+
 def object_tags(p, i):
     """Export i's tags (Package.tags); for an unversioned package (RogueCore's own) its values decoded against the
     dump's usmap, as the same rows (unversioned.rows), or None where they cannot be read: no usmap, or a value the
@@ -2285,9 +2308,8 @@ def main():
     if UE5 and game_dir:
         # A UE5 game's own packages hold unversioned properties: read against the dump's usmap (unversioned.py)
         import unversioned
-        usmap = unversioned.find_usmap(sdk_dir)
-        UNVERSIONED = unversioned.Decoder(unversioned.Usmap(usmap)) if usmap else None
-        print("  unversioned values: %s" % (usmap or "no usmap beside the dump, so no CDO values or struct defaults"))
+        UNVERSIONED, why = unversioned_decoder(unversioned.find_usmap(sdk_dir), game_dir[0])
+        print("  unversioned values: %s" % why)
 
     # The enums and structs a mod's own C++ declares in its package's namespace (EEE's Game::_ElytrasMods::EEE_lib::
     # EModuleType): an extracted mod pak (--game) holds their packages too, and a second definition would clash.

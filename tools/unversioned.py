@@ -15,7 +15,8 @@ Where each struct's own ChildProperties come from:
   CompareUnrealProperties), which equals ChildProperties order because UHT emits a class's properties in declaration
   order (ConstructFProperties walks the array backwards and prepends, UObjectGlobals.cpp 6572) and MSVC lays members
   out in declaration order. Checked, not assumed: a decode must read every value to the export's end (Decoder.object's
-  `exact`), which a wrong order breaks at the first two neighbours of different sizes.
+  `exact`), which a wrong order breaks at the first two neighbours of different sizes. A usmap of ANOTHER build is
+  only sometimes caught that way: see build_check.
 
 How a value reads (5.6 source): a numeric, enum or native bool at the top of an unversioned struct is its raw integer
 (FUnversionedPropertySerializer::SerializeAsInteger); everything else, and every container element, goes through the
@@ -26,6 +27,7 @@ an unversioned struct again.
 
 As a module: Usmap(path), Decoder(usmap).object(pkg, export index) -> Values (a list of Value), or raises Undecodable."""
 import os
+import re
 import struct
 import sys
 
@@ -69,7 +71,9 @@ def type_name(t):
 
 class Usmap:
     """A .usmap: {struct name: (super name or None, [Prop] in the struct's own schema order)}, {enum name: {value:
-    name}}. Versions 0-4 (Initial .. ExplicitEnumValues), uncompressed or zstd (method 3)."""
+    name}}. Versions 0-4 (Initial .. ExplicitEnumValues), uncompressed or zstd (method 3, which needs Python 3.14's
+    compression.zstd: every RC usmap Dumper-7 wrote is one). A versioned usmap, another method or a Python without
+    zstd raises ValueError / ImportError."""
 
     def __init__(s, path):
         s.path = path
@@ -137,6 +141,53 @@ def find_usmap(sdk_dir):
     return os.path.normpath(os.path.join(d, found[0])) if found else None
 
 
+# ---- which build: the usmap's and the extract's
+#
+# A usmap of another build than the packages is not reliably caught by the read. Most of the time a changed class
+# shifts the indices so that the header counts past the schema or the values stop short of the export's end, but where
+# the properties that moved have the same sizes the bytes read cleanly under the wrong names: of RC's 4 062 CDOs that
+# read against 163674's usmap, 3 724 also read against 158178's, and 39 of those under other names (BP_Elevator_Exit_Safe's
+# RootComponent as ParentComponent). The value checks in read() (a bool 0 or 1, a native enum's value, an object index
+# inside the package) take a few of those; only knowing the two builds takes the rest. Dumper-7 names a dump and its
+# usmap <engine>-<CL>+<branch>-<project>; `pak.py extract` stamps the extract with the shipping exe's ProductVersion,
+# <branch>-CL-<CL> (BUILD_STAMP, in the out dir).
+
+BUILD_STAMP = 'pak-build.txt'
+
+
+def usmap_build(path):
+    """The changelist a Dumper-7 usmap is of, off its name (5.6.1-163674+Live-RogueCore.usmap), else None."""
+    m = re.match(r'\d+\.\d+\.\d+-(\d+)\+', os.path.basename(path))
+    return int(m.group(1)) if m else None
+
+
+def extract_build(content):
+    """(the stamp's text, its changelist or None) of the extract a content dir (<out>/RogueCore/Content) is in: the
+    BUILD_STAMP `pak.py extract` wrote in <out>, looked for up to three folders up. None when there is no stamp."""
+    d = os.path.abspath(content)
+    for _ in range(4):
+        f = os.path.join(d, BUILD_STAMP)
+        if os.path.exists(f):
+            with open(f, encoding='utf-8') as fh: text = fh.readline().strip()
+            m = re.search(r'CL-(\d+)', text)
+            return text, int(m.group(1)) if m else None
+        d = os.path.dirname(d)
+    return None
+
+
+def build_check(content, usmap):
+    """Whether the extract at content and the usmap are of one build: (True, why), (False, why) where they are known to
+    differ, (None, why) where either build is unknown."""
+    u, x = usmap_build(usmap), extract_build(content)
+    if x is None:
+        return None, 'the extract has no %s (pak.py extract writes one)' % BUILD_STAMP
+    if u is None or x[1] is None:
+        return None, 'the build of %s' % ('the usmap %s' % os.path.basename(usmap) if u is None else 'the extract (%s)' % x[0])
+    if u != x[1]:
+        return False, 'the extract is CL-%d (%s), the usmap CL-%d' % (x[1], x[0], u)
+    return True, 'CL-%d' % u
+
+
 # ---- values
 
 class Undecodable(Exception):
@@ -161,6 +212,10 @@ class Values(list):
     def get(s, name):
         return next((v for v in s if v.name.lower() == name.lower()), None)
 
+
+# What a read of bytes that are not what the schema says raises, in this reader or the package reads it calls
+# (Package.struct's own search takes the same): turned into Undecodable, never let out.
+BAD_READ = (IndexError, KeyError, ValueError, OverflowError, MemoryError, struct.error)
 
 RF_CLASS_DEFAULT_OBJECT = 0x10
 
@@ -247,7 +302,7 @@ class Decoder:
         """Export i's own properties, against its class's schema: Values, .end where they stopped. A schema that
         cannot be built (a parent package whose class body does not read) raises Undecodable too."""
         try: schema = s.class_schema(pkg, pkg.exports[i]['cls'])
-        except (ValueError, IndexError, KeyError, struct.error) as e: raise Undecodable('the class schema: %s' % e)
+        except BAD_READ as e: raise Undecodable('the class schema: %s' % e)
         return s.read_struct(pkg, R(pkg.blob(i)), schema)
 
     def checked(s, pkg, i):
@@ -263,7 +318,7 @@ class Decoder:
             v.sparse = None
             if flag and -len(pkg.imports) <= flag <= len(pkg.exports):
                 try: schema = s.class_schema(pkg, flag)
-                except (ValueError, IndexError, KeyError, struct.error) as e: raise Undecodable('the sparse class data: %s' % e)
+                except BAD_READ as e: raise Undecodable('the sparse class data: %s' % e)
                 v.sparse = s.read_struct(pkg, R(b, v.end + 4), schema)
                 if v.sparse.end == len(b): return v
             elif flag == 0 and v.end + 4 == len(b):
@@ -277,7 +332,7 @@ class Decoder:
         """A UserDefinedStruct's default instance, at offset `at` of export i (UUserDefinedStruct::Serialize), the
         export's last bytes: a read that does not end there raises Undecodable."""
         try: schema = s.class_schema(pkg, i + 1)
-        except (ValueError, IndexError, KeyError, struct.error) as e: raise Undecodable('the struct schema: %s' % e)
+        except BAD_READ as e: raise Undecodable('the struct schema: %s' % e)
         v = s.read_struct(pkg, R(pkg.blob(i), at), schema)
         if v.end != len(pkg.blob(i)):
             raise Undecodable('the default instance ends at %d of %d' % (v.end, len(pkg.blob(i))))
@@ -313,7 +368,7 @@ class Decoder:
                 else:
                     o = r.o
                     try: v = s.read(pkg, r, p.type, True)
-                    except (IndexError, struct.error, UnicodeDecodeError, KeyError) as e:
+                    except BAD_READ as e:
                         raise Undecodable('%s: %s' % (p.name, e))
                     except Undecodable as e:
                         raise Undecodable('%s: %s' % (p.name, e))
@@ -334,12 +389,19 @@ class Decoder:
         if k in SCALARS:
             f = SCALARS[k]
             v = struct.unpack_from(f, r.b, r.o)[0]; r.o += struct.calcsize(f)
+            if k == 'BoolProperty' and v > 1:            # a native bool's byte, a bitfield's SerializeItem: 0 or 1
+                raise Undecodable('a bool of %d' % v)
             return v
         if k == 'EnumProperty':
-            if top: return s.read(pkg, r, t[1], True)
-            return s.name(pkg, r)                          # FEnumProperty / FByteProperty::SerializeItem: by name
+            if not top: return s.name(pkg, r)              # FEnumProperty / FByteProperty::SerializeItem: by name
+            v = s.read(pkg, r, t[1], True)
+            known = s.usmap.enums.get(t[2]) if s.usmap.version >= 4 else None    # a native enum's values (ExplicitEnumValues)
+            if known is not None and v not in known: raise Undecodable('%d is no value of %s' % (v, t[2]))
+            return v
         if k in ('ObjectProperty', 'ClassProperty', 'WeakObjectProperty', 'InterfaceProperty'):
-            return ('object', r.i32())
+            v = r.i32()
+            if not -len(pkg.imports) <= v <= len(pkg.exports): raise Undecodable('an object index of %d' % v)
+            return ('object', v)
         if k == 'LazyObjectProperty':
             return r.guid()
         if k in ('SoftObjectProperty', 'SoftClassProperty', 'AssetObjectProperty'):
@@ -481,6 +543,8 @@ def main():
     bases = []
     for a in args[1:]:
         if os.path.isdir(a):
+            same, why = build_check(a, args[0])
+            if not same: print('warning: %s: %s, so values may read under the wrong names' % (a, why), file=sys.stderr)
             invariants.GAME_CONTENT[:] = [a] if a.replace(os.sep, '/').rstrip('/').endswith('/Content') else []
             bases += invariants.packages([a])
         else:
