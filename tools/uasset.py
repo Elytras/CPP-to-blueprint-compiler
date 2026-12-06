@@ -24,8 +24,9 @@ Looks inside a package; <base> is its path without .uasset/.uexp, export indexes
   walk      a UFunction export's bytecode with the 4.27 grammar, each top-level expression with its disk and memory
             size, the totals compared to the header. --ue5: every script function of a UE 5.6 package (or those whose
             name contains a substring) with the 5.6 operands, each expression at the memory offset jumps name
-  ops       every script function of every package under the dirs, walked exactly (4.27 or 5.6 grammar by package):
-            each expression whose opcode is in --ops (hex; default the UE5-only tokens 0C 11 37 41 4A 70 71 72) as
+  ops       every script function of every package (.uasset and .umap) under the dirs, walked exactly (4.27 or 5.6
+            grammar by package): each expression whose opcode is in --ops (hex; default the tokens 4.27 lacks,
+            0C 11 37 41 70 71 72, and the deprecated 4A) as
             package  Class:Function  token at mem M (disk +D), then every walk that failed or missed the header's
             sizes. Finds a shipped target for a token (S40: AutoRTFM in RogueCore's content)"""
 import os
@@ -580,7 +581,7 @@ NAMES = {0:'LocalVariable',1:'InstanceVariable',2:'DefaultVariable',4:'Return',6
  0x34:'UnicodeStringConst',0x35:'Int64Const',0x36:'UInt64Const',0x38:'PrimitiveCast',0x39:'SetSet',0x3A:'EndSet',0x3B:'SetMap',
  0x3C:'EndMap',0x3D:'SetConst',0x3E:'EndSetConst',0x3F:'MapConst',0x40:'EndMapConst',0x42:'StructMemberContext',
  0x43:'LetMulticastDelegate',0x44:'LetDelegate',0x45:'LocalVirtualFunction',0x46:'LocalFinalFunction',0x48:'LocalOutVariable',
- 0x4B:'InstanceDelegate',0x4C:'PushExecutionFlow',0x4D:'PopExecutionFlow',0x4E:'ComputedJump',0x4F:'PopExecutionFlowIfNot',
+ 0x4A:'DeprecatedOp4A',0x4B:'InstanceDelegate',0x4C:'PushExecutionFlow',0x4D:'PopExecutionFlow',0x4E:'ComputedJump',0x4F:'PopExecutionFlowIfNot',
  0x50:'Breakpoint',0x51:'InterfaceContext',0x52:'ObjToInterfaceCast',0x53:'EndOfScript',0x54:'CrossInterfaceCast',
  0x55:'InterfaceToObjCast',0x5A:'WireTracepoint',0x5B:'SkipOffsetConst',0x5C:'AddMulticastDelegate',0x5D:'ClearMulticastDelegate',
  0x5E:'Tracepoint',0x5F:'LetObj',0x60:'LetWeakObjPtr',0x61:'BindDelegate',0x62:'RemoveMulticastDelegate',0x63:'CallMulticastDelegate',
@@ -633,7 +634,7 @@ class W:
         elif op == 6: info = 'to %d' % s.i32()
         elif op == 7: info = 'to %d' % s.i32(); s.expr()
         elif op == 9: s.u16(); s.u8(); s.expr()   # EX_Assert; 0x08 is unassigned in 4.27 (Script.h)
-        elif op in (0xB, 0x15, 0x16, 0x17, 0x25, 0x26, 0x27, 0x28, 0x2A, 0x2D, 0x30, 0x32, 0x3A, 0x3C, 0x3E, 0x40, 0x4D, 0x50, 0x53, 0x5A, 0x5E, 0x66): pass
+        elif op in (0xB, 0x15, 0x16, 0x17, 0x25, 0x26, 0x27, 0x28, 0x2A, 0x2D, 0x30, 0x32, 0x3A, 0x3C, 0x3E, 0x40, 0x4A, 0x4D, 0x50, 0x53, 0x5A, 0x5E, 0x66): pass
         elif op == 0xF: info = s.fieldpath(); s.expr(); s.expr()
         elif op in (0x14, 0x43, 0x44, 0x5F, 0x60): s.expr(); s.expr()
         elif op in (0x13, 0x2E, 0x52, 0x54, 0x55): info = s.ptr(); s.expr()
@@ -691,13 +692,15 @@ class W:
 
 NAMES5 = dict(NAMES)
 NAMES5.update({0x37: 'DoubleConst', 0x41: 'Vector3fConst', 0x0C: 'NothingInt32', 0x11: 'BitFieldConst',
-               0x4A: 'DeprecatedOp4A', 0x70: 'AutoRtfmTransact', 0x71: 'AutoRtfmStopTransact', 0x72: 'AutoRtfmAbortIfNot'})
-UE5_ONLY = (0x0C, 0x11, 0x37, 0x41, 0x4A, 0x70, 0x71, 0x72)     # the tokens a 4.27 script never holds
+               0x70: 'AutoRtfmTransact', 0x71: 'AutoRtfmStopTransact', 0x72: 'AutoRtfmAbortIfNot'})
+UE5_ONLY = (0x0C, 0x11, 0x37, 0x41, 0x70, 0x71, 0x72)     # the tokens 4.27's Script.h does not declare
+RARE = UE5_ONLY + (0x4A,)       # `ops`'s default: those, and EX_DeprecatedOp4A, which both versions declare deprecated
+                                # (no operand, 4.27 ScriptSerialization.h 255: W reads it, and W5 through W)
 
 
 class W5(W):
     """W with the 5.6 operands: LWC doubles in vector, rotator and transform consts, EX_DoubleConst 0x37,
-    EX_Vector3fConst 0x41, EX_NothingInt32 0x0C, EX_BitFieldConst 0x11, EX_DeprecatedOp4A 0x4A, and AutoRTFM's
+    EX_Vector3fConst 0x41, EX_NothingInt32 0x0C, EX_BitFieldConst 0x11, and AutoRTFM's
     EX_AutoRtfmTransact / StopTransact / AbortIfNot 0x70-0x72 (ScriptSerialization.h 648-665: a transaction id and the
     code offset past it, then expressions up to the stop token, which holds the id and an EAutoRtfmStopTransactMode
     byte; the abort token holds its bool condition)."""
@@ -725,7 +728,6 @@ class W5(W):
         elif op == 0x11: info = s.fieldpath() + ' = %d' % s.u8()
         elif op in (0x22, 0x23): info = '(%g, %g, %g)' % (s.f64(), s.f64(), s.f64())
         elif op == 0x2B: s.raw(80)                      # FTransform: a quat and two vectors, all doubles
-        # 0x4A: EX_DeprecatedOp4A has no operand
         s.log.append((start_o, start_m, s.o - start_o, s.mem - start_m, '  ' * s.depth + NAMES5[op], info))
         return op
 
@@ -791,10 +793,11 @@ def ops_package(job):
     """One package's script functions walked exactly (invariants.Package reads the UStruct body, so the script's start
     and both header sizes are known, not guessed): (hits, walked, failures). A hit is (class, function, op, memory
     offset, disk offset); a failure is (function, why): an op the grammar lacks, or a walk that ends off the header's
-    sizes. Read first for b'Function' in the .uasset's name table, so the 40k textures and meshes cost one read each."""
+    sizes. Read first for b'Function' in the header's name table, so the 40k textures and meshes cost one read each."""
     base, wanted = job
     try:
-        with open(base + '.uasset', 'rb') as f:
+        import uasset_io
+        with open(uasset_io.header(base), 'rb') as f:
             if b'Function\0' not in f.read(): return base, [], 0, []
         import invariants
         pkg = invariants.Package(base)
@@ -820,16 +823,34 @@ def ops_package(job):
 
 
 def ops_cmd(args):
-    """Every script function under the given dirs or bases, walked with its package's grammar; prints each expression
-    whose opcode is in --ops (default the UE5-only tokens), then the failed walks. --jobs N runs N processes."""
+    """Every script function under the given dirs or bases, maps included, walked with its package's grammar; prints
+    each expression whose opcode is in --ops (default RARE), then the failed walks. --jobs=N runs N processes.
+    The scan exists to prove a token absent, so input it cannot read stops it with the usage line rather than end in
+    a clean-looking '0 hit(s)': an option other than --ops=/--jobs= (`--jobs 8` too), a root that is neither a dir
+    nor a package base, and roots holding no package."""
     import invariants
-    opt = {a.split('=')[0]: a.split('=', 1)[1] for a in args if a.startswith('--') and '=' in a}
-    roots = [a for a in args if not a.startswith('--')]
+    usage = "usage: uasset.py ops <dir or base>... [--ops=70,71,72,11] [--jobs=N]"
+    opt, roots = {}, []
+    for a in args:
+        if a.startswith('--'):
+            k, eq, v = a.partition('=')
+            if k not in ('--ops', '--jobs') or not eq or not v:
+                sys.exit('ops: %r is not --ops=<hex,...> or --jobs=<N>\n%s' % (a, usage))
+            opt[k] = v
+        elif os.path.isdir(a) or any(os.path.isfile(a + x) for x in ('.uasset', '.umap')):
+            roots.append(a)
+        else:
+            sys.exit('ops: %r is neither a dir nor a package base (a path without .uasset/.umap)\n%s' % (a, usage))
     if not roots:
-        sys.exit("usage: uasset.py ops <dir or base>... [--ops=70,71,72,11] [--jobs=N]")
-    wanted = {int(x, 16) for x in opt['--ops'].split(',')} if '--ops' in opt else set(UE5_ONLY)
-    jobs = int(opt.get('--jobs', min(8, os.cpu_count() or 1)))
-    bases = invariants.packages(roots)
+        sys.exit(usage)
+    try:
+        wanted = {int(x, 16) for x in opt['--ops'].split(',')} if '--ops' in opt else set(RARE)
+        jobs = int(opt.get('--jobs', min(8, os.cpu_count() or 1)))
+    except ValueError as x:
+        sys.exit('ops: %s\n%s' % (x, usage))
+    bases = invariants.packages(roots, maps=True)
+    if not bases:
+        sys.exit('ops: no .uasset or .umap package under %s\n%s' % (', '.join(roots), usage))
     work = [(b, wanted) for b in bases]
     if jobs > 1:
         import multiprocessing

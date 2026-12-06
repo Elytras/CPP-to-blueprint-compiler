@@ -2,6 +2,7 @@
 """The one package reader: a byte reader with UE's FString, the FPackageFileSummary of a 4.27 or a 5.x package, and
 its name, import and export tables. uasset.py's subcommands, invariants.py, runscript.py and the other tools read
 packages through it."""
+import os
 import struct
 
 PKG_FLAGS = [
@@ -144,10 +145,15 @@ def tables(ua, sm):
     return names, imports, exports
 
 
+def header(base):
+    """A package's header file: base.uasset, or base.umap for a map, whose header a cook names so."""
+    return base + ".umap" if not os.path.exists(base + ".uasset") and os.path.exists(base + ".umap") else base + ".uasset"
+
+
 def load(base):
-    """A package by its path without .uasset/.uexp: (uasset bytes, uexp bytes, the header size export offsets count
-    from, names, imports as Imp, exports as dicts of cls/super/tmpl/outer FPackageIndex, name, flags, size, off)."""
-    ua = open(base + ".uasset", "rb").read()
+    """A package by its path without .uasset/.umap/.uexp: (header bytes, uexp bytes, the header size export offsets
+    count from, names, imports as Imp, exports as dicts of cls/super/tmpl/outer FPackageIndex, name, flags, size, off)."""
+    ua = open(header(base), "rb").read()
     try: ue = open(base + ".uexp", "rb").read()
     except FileNotFoundError: ue = b""
     sm = summary(ua)
@@ -173,7 +179,7 @@ def load(base):
 def preload(base):
     """Each export's EDL preload dependencies, as FPackageIndex lists: serialize-before-serialize, create-before-
     serialize, serialize-before-create, create-before-create. A cooked package only (the summary walk of Cooked.cpp)."""
-    ua = open(base + ".uasset", "rb").read()
+    ua = open(header(base), "rb").read()
     sm = summary(ua)
     deps = struct.unpack_from('<%di' % max(sm["pcount"], 0), ua, sm["poff"])   # an editor package has -1
     out = []
