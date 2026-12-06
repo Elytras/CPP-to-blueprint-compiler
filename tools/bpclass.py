@@ -202,7 +202,16 @@ def own_files(c):
     folder, stem = os.path.dirname(c.file), os.path.splitext(os.path.basename(c.file))[0]
     if stem != c.name:
         raise ValueError("%s is declared in %s among other code; give it its own %s.h first" % (c.name, rel(c.file), c.name))
-    return [p for p in (os.path.join(folder, c.name + e) for e in (".h", ".cpp")) if os.path.exists(p)]
+    paths = [p for p in (os.path.join(folder, c.name + e) for e in (".h", ".cpp")) if os.path.exists(p)]
+    for path in paths:   # its own-named file can still declare other classes, which would go with it
+        text = read(path)[0]
+        ms = list(CLASS.finditer(text))
+        others = [m.group(1) for i, m in enumerate(ms) if m.group(1) != c.name and not ENGINE_DECL.search(
+            text, m.end(), ms[i + 1].start() if i + 1 < len(ms) else len(text))]
+        if others:
+            raise ValueError("%s shares %s with %s; give it its own %s.h first"
+                             % (c.name, rel(path), ", ".join(others), c.name))
+    return paths
 
 
 def check_new_name(name, found):
