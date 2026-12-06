@@ -1610,6 +1610,7 @@ struct FCallIR
     uint64 WrittenArgs = ~uint64(0);    // bit I: argument I must stay its own variable, which the callee may write: see ContainerWrites
     std::vector<std::string> RefParms;  // per argument, the type of the reference parameter it binds, else "": see HoistCallArgs
     bool bRefsTakeConst = false;        // a native's P_GET_PROPERTY_REF: a constant there goes through the thunk's own buffer
+                                        // (not one the VM may skip, which steps it with none: FillRefParms)
     uint64 EmptiedArgs = 0;             // bit I: argument I is a native's out TArray, emptied just before the call: see HoistCallArgs
     std::string VirtualName;            // a generated class's own instance method: EX_VirtualFunction resolves it by name at run time
     bool bLocal = false;                // EX_LocalVirtualFunction / EX_LocalFinalFunction: a script function that is no RPC
@@ -2913,6 +2914,14 @@ private:
     {
         auto It = OutArrayArgs.find(Package.substr(Package.rfind('/') + 1) + "." + Class + "." + Fn);
         return It == OutArrayArgs.end() ? 0 : It->second;
+    }
+    /* UeApi/ValueRefs.json: the same keys -> bit I for each const reference parameter I that UeApi spells by value (a
+       delegate, an object): FillRefParms. A UeApi without the file names none, as before. */
+    std::map<std::string, uint64> ValueRefArgs;
+    uint64 ValueRefsOf(const std::string& Package, const std::string& Class, const std::string& Fn) const
+    {
+        auto It = ValueRefArgs.find(Package.substr(Package.rfind('/') + 1) + "." + Class + "." + Fn);
+        return It == ValueRefArgs.end() ? 0 : It->second;
     }
     std::map<std::string, FIndex> CurSignatures;      // Generate: dispatcher name -> its signature function export
     std::map<std::string, std::pair<std::string, FIndex>> DelegateSigs;    // Generate: a TDelegate type's DelegateKey ->
@@ -9992,6 +10001,7 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
     const Json* FullDecl = nullptr;     // the UFunction's own signature, whichever overload was called
     const Json* Receiver = nullptr;     // a forwarded method's object, first among the arguments (UObject::GetOuter)
     uint64 OutArrays = 0;               // a native callee's out TArray parameters (OutArrays.json)
+    uint64 ValueRefs = 0;               // a UeApi callee's const references spelled by value (ValueRefs.json)
     if (K == "CXXMemberCallExpr")
     {
         if (Kind(*Callee) != "MemberExpr") { *Err = "TODO: unimplemented callee " + Kind(*Callee); return false; }
@@ -10435,6 +10445,7 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
         Out.bFrameHeld = bStatic && Called->IsNative() && FrameHeld.count(MethodName) != 0;
         Out.bStrongOnFrame = Out.bFrameHeld || (bStatic && Called->IsNative() && MethodName == "SpawnObject");
         if (!Out.bScript) OutArrays = OutArraysOf(CalleePackage, CalleeName, UeNameOf(Called, MethodName));
+        if (Called->bUeApi) ValueRefs = ValueRefsOf(CalleePackage, CalleeName, UeNameOf(Called, MethodName));
         /* A Blueprint static needs the CDO context; EX_CallMath finds it itself for a native, but never asks the
            callspace an authority-only or cosmetic one has (KismetCompilerVMBackend.cpp 1222-1231): that one is called
            through CallFunction on the CDO, as the editor calls it. */
@@ -10588,16 +10599,24 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
        take the address (ProcessScriptFunction), and a native reads it through Stack.MostRecentPropertyAddress whenever
        the argument left one (P_GET_PROPERTY_REF), which a nested call does - the address of whatever ITS arguments read
        last. HoistCallArgs gives such an argument a local to live in. genueapi keeps a native's const reference
-       parameters `const T&` for this (Dumper-7's flags; its spelling alone cannot tell one from a by-value string). */
+       parameters `const T&` for this (Dumper-7's flags; its spelling alone cannot tell one from a by-value string).
+       A native the VM may skip steps them with no result buffer too: an authority-only one on a client, a cosmetic one
+       on a dedicated server, an RPC it absorbs (CallFunction asks the callspace of these alone, ScriptCore.cpp 976;
+       SkipFunction, 764). There a constant or an InstanceDelegate writes through null, so it takes a local as well,
+       as the editor's Create Event node keeps its delegate in one. A delegate's and an object's const reference keep
+       their by-value spelling in UeApi, and ValueRefs.json names them: they count where the VM may step them so. */
     auto FillRefParms = [&] {
         if (Out.Args.size() != Parms.size()) return;
         Out.EmptiedArgs = OutArrays;        // the arguments stand where the UFunction's parameters do
         Out.RefParms.clear();
-        Out.bRefsTakeConst = !Out.bScript;
+        const bool bSkippable = !Out.bScript && FullDecl && (AccessFlagsOf(*FullDecl) | NetFlagsOf(*FullDecl)) != 0;
+        Out.bRefsTakeConst = !Out.bScript && !bSkippable;
         ForEach(*FullDecl, [&](const Json& C) {
             if (Kind(C) != "ParmVarDecl") return;
             std::string T = TypeOf(C);
-            const bool bRef = !T.empty() && T.back() == '&';
+            const size_t At = Out.RefParms.size();
+            const bool bRef = (!T.empty() && T.back() == '&')
+                           || ((Out.bScript || bSkippable) && At < 64 && ((ValueRefs >> At) & 1));
             while (!T.empty() && (T.back() == '&' || T.back() == ' ')) T.pop_back();
             Out.RefParms.push_back(bRef ? StripTypeKeywords(T) : std::string());
         });
@@ -18595,7 +18614,7 @@ bool FCompiler::HoistCallArgs(FCallIR& C, FBlueprintClass& BP, std::vector<FProp
            steps it with a null result pointer, which EX_IntConst and the like would write through; a native's
            P_GET_PROPERTY_REF reads the address the argument left, and a call or a cast leaves the address of what ITS
            operands read (execStructMemberContext's rule, one level up). A constant leaves none, so a native reads it
-           from its own buffer: it stays as it is there. */
+           from its own buffer: it stays as it is there, unless the VM may skip that native (FillRefParms). */
         // ponytail: the local is made after the object is pinned, so an argument that changes the call's object runs
         // first; PinObject would need to see these hoists to fix that, if a mod ever does it.
         if (I < C.RefParms.size() && !C.RefParms[I].empty() && !IsStored(C.Args[I])
@@ -21082,8 +21101,17 @@ std::string FCompiler::SignatureName(const FRecord& In, const std::string& Type,
     const std::string Key = DelegateKey(Type);
     if (const auto It = Names.find(Key); It != Names.end()) return It->second;
     /* A local the compiler makes up (`__Upd0__` parking a value, `__Comma__` probing a type) names nothing the source
-       has, so the signature takes the name of what it is. */
-    const std::string Base = Holder.compare(0, 2, "__") == 0 ? std::string("Delegate") : Holder;
+       has, so the signature takes the name of what it is. Under a parent cooked in another package (another mod's
+       class) a hoisted local's (`__PtrTmp0__`, HoistCallArgs) adds the class's name: that parent may have made a
+       `Delegate__DelegateSignature` the same way, which this compile cannot see (func_super_link). */
+    bool bForeignParent = false;
+    for (const FRecord* A = In.Base.empty() ? nullptr : Find(In.Base); A && !bForeignParent;
+         A = A->Base.empty() ? nullptr : Find(A->Base))
+        bForeignParent = A->IsNative() && A->UePackage.compare(0, 6, "/Game/") == 0;
+    const size_t Leaf = In.CppName.rfind("::");
+    const std::string Base = bForeignParent && Holder.compare(0, 8, "__PtrTmp") == 0
+                           ? In.CppName.substr(Leaf == std::string::npos ? 0 : Leaf + 2) + "_Delegate"
+                           : Holder.compare(0, 2, "__") == 0 ? std::string("Delegate") : Holder;
     std::string Made = Base + "__DelegateSignature";
     for (int32 N = 2; SignatureNameTaken(In, Made); ++N) Made = Base + "_" + std::to_string(N) + "__DelegateSignature";
     MadeSignatures[In.CppName].insert(Made);
@@ -27381,6 +27409,11 @@ bool FCompiler::LoadTables(const std::string& IncludeDir, std::string* Err)
         for (auto It = OutArraysDoc.begin(); It != OutArraysDoc.end(); ++It)
             for (const Json& I : *It)
                 if (I.get<int32>() < 64) OutArrayArgs[It.key()] |= uint64(1) << I.get<int32>();
+    const Json ValueRefsDoc = Json::parse(ReadText(IncludeDir + "/ValueRefs.json"), nullptr, false);
+    if (ValueRefsDoc.is_object())
+        for (auto It = ValueRefsDoc.begin(); It != ValueRefsDoc.end(); ++It)
+            for (const Json& I : *It)
+                if (I.get<int32>() < 64) ValueRefArgs[It.key()] |= uint64(1) << I.get<int32>();
 
     for (const Json& Row : ConvDoc)
         Convs.push_back({ Row.value("from", std::string()), Row.value("to", std::string()),

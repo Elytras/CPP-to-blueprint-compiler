@@ -1329,6 +1329,12 @@ REF_PARMS = {}       # (class, engine function name) -> {parameter spellings tha
 # spells that array `T&`, as it does a UPARAM(ref) one the native reads (AssetRegistry's RunAssetsThroughFilter):
 # only the flags tell them apart, so OutArrays.json names them.
 OUT_ARRAYS = {}      # (package leaf, class, engine function name) -> [index among the parameters, return left out]
+# A const reference parameter is CPF_OutParm, and the VM steps an out parameter's argument with no result buffer where
+# it does not call the function (UObject::SkipFunction, ScriptCore.cpp 764: an authority-only call on a client, a
+# cosmetic one on a dedicated server, an absorbed RPC) and into a script callee (ProcessScriptFunction): a constant or
+# an InstanceDelegate there writes through null. const_ref keeps a delegate's and an object's spelling by value, so
+# ValueRefs.json names those parameters, and AssetGen gives such an argument a local of its own first.
+VALUE_REFS = {}      # (package leaf, class, engine function name) -> [index among the parameters, return left out]
 
 
 def read_ref_parms(sdk_dir):
@@ -1352,6 +1358,8 @@ def read_ref_parms(sdk_dir):
                     REF_PARMS.setdefault(cur[1:], set()).add(p.group(2))
                 if "Parm" not in flags or "ReturnParm" in flags:
                     continue                            # Dumper-7's padding, or the return value
+                if "ReferenceParm" in flags and "ConstParm" in flags and const_ref(p.group(1)) == p.group(1):
+                    VALUE_REFS.setdefault(cur, []).append(at)
                 if p.group(1).startswith("TArray<") and "OutParm" in flags \
                         and not ("ReferenceParm" in flags or "ConstParm" in flags):
                     OUT_ARRAYS.setdefault(cur, []).append(at)
@@ -1838,6 +1846,15 @@ def write_out_arrays(out_dir):
     rows = ['  %s: %s' % (json.dumps("%s.%s.%s" % k), json.dumps(OUT_ARRAYS[k])) for k in keys]
     io.open(os.path.join(out_dir, "OutArrays.json"), "w", encoding="utf-8", newline="\n").write("{\n" + ",\n".join(rows) + "\n}\n")
     print("  native out arrays: %d functions" % len(rows))
+
+
+def write_value_refs(out_dir):
+    """ValueRefs.json: "Package.Class.Function" -> the parameter indices (the return value not counted) of each const
+    reference parameter the header spells by value, a delegate or an object (see VALUE_REFS). Every function, native
+    or a game Blueprint's: AssetGen reads it for a script callee and for a native the VM may skip."""
+    rows = ['  %s: %s' % (json.dumps("%s.%s.%s" % k), json.dumps(VALUE_REFS[k])) for k in sorted(VALUE_REFS)]
+    io.open(os.path.join(out_dir, "ValueRefs.json"), "w", encoding="utf-8", newline="\n").write("{\n" + ",\n".join(rows) + "\n}\n")
+    print("  const reference parameters spelled by value: %d functions" % len(rows))
 
 
 SCRIPT_INHERIT = 0x4AA1364E         # CLASS_ScriptInherit, ObjectMacros.h:249-259
@@ -2432,6 +2449,7 @@ def main():
     write_containers(ordered, sdk_dir, out_dir)
     write_events(sdk_dir, out_dir)
     write_out_arrays(out_dir)
+    write_value_refs(out_dir)
     ops_by_pkg = write_operators(ordered, out_dir)
     write_types(out_dir)
 

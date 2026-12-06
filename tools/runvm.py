@@ -136,6 +136,8 @@ class VM:
         s.env_log = []              # with ref_params, each call's frame as it starts, so ref_writeback finds the callee's
         s.classes = {}              # another class's name -> the base of its package: what runs on an object of it (peer)
         s._peers = {}
+        s.absorbed = {}             # native name -> (indices of its CPF_OutParm parameters, its zeroed return value): a
+                                    # call the engine skips here (an authority-only one on a client: SkipFunction)
 
     def new(s, **vars): return Obj(s.self.cls, **vars)
 
@@ -318,6 +320,19 @@ class VM:
                 r = s.call(name, *vals, on=ctx)
                 if s.ref_params: s.ref_writeback(name, n.kids, s.env_log[first], store)
                 return None if r is STALE and not keep else r
+            if o in (0x1B, 0x1C) and name in s.absorbed:
+                # UObject::SkipFunction (ScriptCore.cpp 764-776), where CallFunction's callspace absorbs the call: each
+                # argument is still stepped, an out parameter's with a null result, which an operand that is no
+                # variable (a constant, an EX_InstanceDelegate, a call) writes through. The return value is zeroed.
+                outs, zero = s.absorbed[name]
+                for i, a in enumerate(n.kids):
+                    if i in outs and a.op not in runscript.ADDRESSABLE \
+                            and not (a.op in (0x19, 0x1A) and a.kids[1].op in runscript.ADDRESSABLE):
+                        raise SystemExit('vm: %s is skipped, and its out parameter %d gets op %02x at mem %d, which '
+                                         'writes through the null result' % (name, i, a.op, a.mem))
+                    ev(a)
+                s.log.append(('skipped', ctx, [name]))
+                return copy.deepcopy(zero)
             if o in (0x1B, 0x45, 0x1C, 0x46, 0x68):
                 runscript.native_refs(n)
                 if name.startswith(('Array_', 'Set_', 'Map_')) and n.kids and n.kids[0].op in (0x19, 0x1A) \
