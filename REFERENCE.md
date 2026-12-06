@@ -8245,6 +8245,7 @@ Until it is fixed, write the statement it points at in another form.
     `SwitchValue at mem <Offset>: a case skips to <Target>, not <Expected>`,
     `SwitchValue at mem <Offset> skips to <Target>, not <Expected>`,
     `op <Op> at mem <Offset> says <N> elements and has <M>`, `pop from an empty flow stack`,
-    `ran off the end of the script` and `<Function>: no script found`. Report it with the mod.
+    `ran off the end of the script`, `<Function>: no script found` and, on a UE 5.6 package,
+    `<Function>: the walk ends at disk <N> mem <M>, the header says <Disk> / <Mem>`. Report it with the mod.
   - `runaway loop`: more than 1,000,000 statements ran in one call. Check the loop's exit condition first; if the C++
     loop ends, report it.
