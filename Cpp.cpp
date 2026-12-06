@@ -2751,7 +2751,7 @@ private:
     bool IsAbstract(const FRecord& R) const;
     /* The nearest `= 0` method R is left with, up its chain, and the class declaring it; {nullptr, ""} when none. */
     std::pair<const FRecord*, std::string> PureMethod(const FRecord& R) const;
-    std::vector<uint8> NativeTail(const FRecord* Component) const;
+    std::vector<uint8> NativeTail(const FRecord* Component, const std::vector<FPropertyDef>* Defaults = nullptr) const;
     std::vector<const Json*> StructArgs(const Json& Value, const FRecord* R, const std::vector<std::string>& Fields) const;
     mutable std::map<std::string, std::string> SourceTexts;             // the mod's .h/.cpp by canonical path, read on demand
     mutable std::vector<const std::string*> FileTexts;                  // per root `files` entry: its SourceTexts, or null
@@ -8716,9 +8716,26 @@ std::pair<const FRecord*, std::string> FCompiler::PureMethod(const FRecord& R) c
      BoundingGeometry, empty without a cutout texture (ParticleModules.cpp, SubUVAnimation.cpp 33-36).
    - UNiagaraSpriteRendererProperties: its cutout DerivedData's BoundingGeometry the same way, empty in all 1,332 of
      DRG's (NiagaraSpriteRendererProperties.cpp Serialize).
-   Too little or too much is fatal alike: the loader checks each export's size ("Serial size mismatch"). */
-std::vector<uint8> FCompiler::NativeTail(const FRecord* Component) const
+   Too little or too much is fatal alike: the loader checks each export's size ("Serial size mismatch").
+   S40, UE 5.6 (an unversioned package reads at the engine's custom versions):
+   - UActorComponent: UCSModifiedProperties, a TArray<FSimpleMemberReference>, so an empty array's int32 count, ahead
+     of every subclass's part (FFortniteReleaseBranchCustomObjectVersion ActorComponentUCSModifiedPropertiesSparseStorage,
+     ActorComponent.cpp). Each of RogueCore's own component templates whose properties are all default ends in exactly
+     the guid bool and this count.
+   - USceneComponent: once bComputeBoundsOnceForGame is true it reads a bool bIsCooked, then Bounds if that is true
+     (FUE5SpecialProjectStreamObjectVersion SerializeSceneComponentStaticBounds, SceneComponent.cpp Serialize). The
+     engine's default is false, so only a template whose own Defaults set it true gets the bool, false: an override
+     that leaves it to an archetype setting it true is not seen here.
+   The rest of this list was read for 4.27 only; on 5.6 every component of S40's ActorRc was re-read (SceneComponent,
+   PrimitiveComponent, StaticMeshComponent, the light components: only the two above read anything new). */
+std::vector<uint8> FCompiler::NativeTail(const FRecord* Component, const std::vector<FPropertyDef>* Defaults) const
 {
+    auto SetsTrue = [&](const char* Name) {
+        if (Defaults)
+            for (const FPropertyDef& D : *Defaults)
+                if (D.Name == Name) return D.Default.K == FDefaultValue::Bool && D.Default.I != 0;
+        return false;
+    };
     std::vector<const FRecord*> Chain;
     for (const FRecord* A = Component; A; A = A->Base.empty() ? nullptr : Find(A->Base)) Chain.insert(Chain.begin(), A);
     std::vector<uint8> Tail;
@@ -8727,7 +8744,10 @@ std::vector<uint8> FCompiler::NativeTail(const FRecord* Component) const
     };
     for (const FRecord* A : Chain)
     {
-        if (A->UeName == "StaticMeshComponent") I32({ 0 });
+        if (A->UeName == "ActorComponent" && A->UePackage == "/Script/Engine") { if (IsUE5()) I32({ 0 }); }
+        else if (A->UeName == "SceneComponent" && A->UePackage == "/Script/Engine")
+        { if (IsUE5() && SetsTrue("bComputeBoundsOnceForGame")) I32({ 0 }); }
+        else if (A->UeName == "StaticMeshComponent") I32({ 0 });
         else if (A->UeName == "InstancedStaticMeshComponent") I32({ 1, 64, 0, 4, 0, 0, 0 });
         else if (A->UeName == "HierarchicalInstancedStaticMeshComponent") I32({ 64, 0 });
         else if (A->UeName == "SkyAtmosphereComponent") Tail.resize(Tail.size() + 16);
@@ -19605,7 +19625,8 @@ bool FCompiler::ValueInitStruct(const FRecord& SR, bool bZeros, const std::strin
             if (std::string Weak; TemplateArg(TypeOf(*SF), "TWeakObjectPtr", &Weak)) continue;
             FPropertyDef MD;
             const std::string MName = UeNameOf(R, Name(*SF));
-            if (!TypeToProperty(TypeOf(*SF), MName, 0, "member " + MName + " of " + R->CppName, BP, &MD, Err)) return false;
+            if (!TypeToProperty(TypeOf(*SF), MName, 0, NativeMemberWhere(R, TypeOf(*SF), MName, "member " + MName + " of " + R->CppName),
+                                BP, &MD, Err)) return false;
             if (!bZeros && First(*SF))
             {
                 if (!LowerDefault(*SF, MD, BP, Err, nullptr, /*bKeepZero=*/true)) return false;
@@ -20067,7 +20088,7 @@ bool FCompiler::LowerDefault(const Json& F, FPropertyDef& PD, FBlueprintClass& B
             if (std::string Weak; TemplateArg(TypeOf(*Fields[I]), "TWeakObjectPtr", &Weak)) continue;     // as above
             FPropertyDef MD;
             const std::string MName = UeNameOf(SR, Name(*Fields[I]));
-            if (!TypeToProperty(TypeOf(*Fields[I]), MName, 0, "member " + MName + " of " + SR->CppName,
+            if (!TypeToProperty(TypeOf(*Fields[I]), MName, 0, NativeMemberWhere(SR, TypeOf(*Fields[I]), MName, "member " + MName + " of " + SR->CppName),
                                 BP, &MD, Err))
                 return false;
             /* Every member is written, so a zero is a value here and not "leave it out". One the braces leave out
@@ -20779,6 +20800,7 @@ bool FCompiler::TypeToProperty(const std::string& QualType, const std::string& P
         *Out = ClassParam(PName, UClassImp, UObjectImp, ExtraFlags);
         return true;
     }
+    if (Type == "float" && Where.compare(0, 20, "native float member ") == 0) { *Out = SingleParam(PName, ExtraFlags); return true; }
     if (Type == "float" || (IsUE5() && Type == "double")) { *Out = FloatParam(PName, ExtraFlags); return true; }
     if (Type == "int" || Type == "int32") { *Out = IntParam(PName, ExtraFlags); return true; }
     if (Type == "int64" || Type == "long long") { *Out = Int64Param(PName, ExtraFlags); return true; }
@@ -21951,6 +21973,10 @@ std::string FCompiler::NativeMemberWhere(const FRecord* Declarer, const std::str
                                          const std::string& Where) const
 {
     const std::string T = StripTypeKeywords(Type);
+    /* S40: an engine class's or struct's `float` is a 4-byte FloatProperty on UE5, not the Blueprint real, so its tag
+       says so (ULightComponentBase::Intensity on a template, AActor::CustomTimeDilation on a CDO, FHitResult::Distance
+       in a struct value). TypeToProperty reads the prefix. */
+    if (Declarer && IsSingleNative(*Declarer) && T == "float") return "native float member " + Name;
     const auto E = Enums.find(T);
     const std::string U = E == Enums.end() ? T : E->second.Underlying;
     const bool bUnsigned = U == "uint16" || U == "uint32" || U == "unsigned short" || U == "unsigned int";
@@ -24861,7 +24887,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
                a component Blueprint's generated class. */
             const FIndex CompClass = BP.EngineClass(PackageOf(*CR), ClassOf(*CR));
             const FIndex CompCdo = BP.ClassDefaultObject(PackageOf(*CR), ClassOf(*CR));
-            BP.AddComponent(FieldName, CompClass, CompCdo, bIsScene, ComponentDefaults[FieldName], NativeTail(CR));
+            BP.AddComponent(FieldName, CompClass, CompCdo, bIsScene, ComponentDefaults[FieldName], NativeTail(CR, &ComponentDefaults[FieldName]));
             if (auto Node = R.ScsNodes.find(FieldName); Node != R.ScsNodes.end())
             {
                 uint32 Guid[4] = {};
@@ -25168,7 +25194,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         }
         BP.AddSubobjectOverride(Sub->substr(0, Space), UeNameOf(Entry.second.Owner, Entry.first),
                                 BP.EngineClass(Sub->substr(Space + 1, Dot - Space - 1), Sub->substr(Dot + 1)),
-                                Entry.second.Defaults, NativeTail(Find("U" + Sub->substr(Dot + 1))));
+                                Entry.second.Defaults, NativeTail(Find("U" + Sub->substr(Dot + 1)), &Entry.second.Defaults));
     }
     /* A parent this compile cooks exports the native subobjects its own UE_DEFAULTS restate, and those a class below it
        restates, as the loop above makes this class's; this class is serialized after each (AddParentSubobject), whether
@@ -25310,7 +25336,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         BP.AddComponentOverride(VarName, BP.EngineClass(PackageOf(*CR), ClassOf(*CR)),
                                 bReclassed ? BP.ClassDefaultObject(PackageOf(*CR), ClassOf(*CR))
                                            : BP.Subobject(PackageOf(*CR), ClassOf(*CR), ArchetypeClass, VarName + "_GEN_VARIABLE"),
-                                OwnerClass, NodeGuid, Entry.second.Defaults, NativeTail(CR));
+                                OwnerClass, NodeGuid, Entry.second.Defaults, NativeTail(CR, &Entry.second.Defaults));
     }
 
     /* UE_INSTANCED's objects, each archetyped as the engine finds its archetype (UObjectArchetype.cpp 64-83): the object
@@ -25527,7 +25553,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         O.Class = BP.EngineClass(PackageOf(*S.Class), ClassOf(*S.Class));
         O.Archetype = Archetype.V != 0 ? Archetype : BP.DefaultObject(PackageOf(*S.Class), ClassOf(*S.Class));
         O.Defaults = InstDefaults[I];
-        O.NativeTail = NativeTail(S.Class);
+        O.NativeTail = NativeTail(S.Class, &O.Defaults);
         BP.AddInstanced(O);
     }
     if (!R.AssetOf.empty()) return FinishAssetDefaults(R, *B, P, BP, InheritedDefaults, OutDir, Err);

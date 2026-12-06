@@ -1590,7 +1590,11 @@ void FBlueprintClass::Finish()
     RootTemplate.SerBeforeSer = { Exp(RowClass).V };
     RootTemplate.SerBeforeCreate = { SceneCompClass.V, SceneCompCdo.V };
     RootTemplate.CreateBeforeCreate = { Exp(RowClass).V };
-    RootTemplate.Serialize = [](FArc& Ar) { TagEnd(Ar); Ar.Bool(false); };
+    RootTemplate.Serialize = [](FArc& Ar) {
+        TagEnd(Ar);
+        Ar.Bool(false);
+        if (IsUE5()) Ar.I32(0);         // UActorComponent's UCSModifiedProperties count on 5.6 (FCompiler::NativeTail)
+    };
     P.AddExport(std::move(RootTemplate));
 
     FExport ScsNode;

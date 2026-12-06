@@ -645,22 +645,23 @@ def export_name_unique(pkg):
         else: seen[key] = k
 
 
-def _native_class(pkg, t, cls, depth=0):
-    """The /Script class export or import `cls` of table t (of package pkg's view) is or descends from, as its name,
-    following /Game class imports into their packages. None where the chain cannot be followed."""
+def _native_class(pkg, t, cls, depth=0, path=False):
+    """The /Script class export or import `cls` of table t (of package pkg's view) is or descends from, as its name
+    (with path, as '/Script/<Module>.<Name>'), following /Game class imports into their packages. None where the chain
+    cannot be followed."""
     if depth > 32 or cls == 0: return None
     if cls > 0:
         e = t.row(cls)
-        return None if e is None else _native_class(pkg, t, e['super'], depth + 1)
+        return None if e is None else _native_class(pkg, t, e['super'], depth + 1, path)
     root = t.root(cls)
     if root is None: return None
     top, me = t.name(t.row(root)['obj']), t.name(t.row(cls)['obj'])
-    if top.startswith('/Script/'): return me
+    if top.startswith('/Script/'): return top + '.' + me if path else me
     base = find_package(pkg, top) if top.startswith('/Game/') else None
     if base is None: return None
     other = header_at(base)
     k = _top_export(other, t.key(t.row(cls)['obj']))
-    return None if k is None else _native_class(pkg, other, other.exports[k]['super'], depth + 1)
+    return None if k is None else _native_class(pkg, other, other.exports[k]['super'], depth + 1, path)
 
 
 # size - (tags + the lazy-object GUID bool) of a non-struct, non-CDO export, by its nearest native class: what each
@@ -801,7 +802,13 @@ def payload_exact(pkg):
     UserDefinedEnum adds its TArray<TPair<FName, int64>> and CppForm byte (UEnum::Serialize, Enum.cpp 33-90); an
     instanced static mesh component's tail is read field by field (_ism_tail: its instance arrays make it vary; the
     game's 9 ISMC exports, 32 bytes each, agree, and no HISMC is in the game, so that one stands on the source alone).
-    CDOs are cdo_body_exact's, structs struct_body_exact's."""
+    CDOs are cdo_body_exact's, structs struct_body_exact's.
+    On 5.x every UActorComponent then reads UCSModifiedProperties, an int32 count, before its subclasses' part
+    (ActorComponent.cpp Serialize, FFortniteReleaseBranchCustomObjectVersion 4): each of RogueCore's component templates
+    with all-default properties ends in exactly the GUID bool and that count. A USceneComponent whose own tags set
+    bComputeBoundsOnceForGame then reads a bool, and Bounds after a true one. Telling a component apart takes UeApi's
+    class chain (--ueapi); without it a 5.x export is skipped."""
+    from invariant_rules import class_tail
     t = raw_tables(pkg)
     for k, e in enumerate(pkg.exports):
         if e['flags'] & RF_ClassDefaultObject or pkg.is_struct(k): continue
@@ -811,6 +818,17 @@ def payload_exact(pkg):
         if end is None: continue                            # unversioned values: the end is not knowable here
         guid =struct.unpack_from('<i', b, end)[0]
         end += 4 + (16 if guid else 0)
+        if pkg.ue5:
+            if not class_tail.ueapi(): continue
+            chain = set(class_tail.native_chain(_native_class(pkg, t, e['cls'], path=True)))
+            if '/Script/Engine.ActorComponent' in chain: end += 4
+            # USceneComponent with bComputeBoundsOnceForGame set reads bIsCooked, then Bounds (FBoxSphereBounds, 7 doubles)
+            # if that is true (SceneComponent.cpp Serialize, SerializeSceneComponentStaticBounds). Only the export's own
+            # tag is seen: an archetype that sets it is not followed.
+            if '/Script/Engine.SceneComponent' in chain and any(
+                    tg['name'] == 'bComputeBoundsOnceForGame' and tg.get('bool') for tg in pkg.tags(k)):
+                cooked = struct.unpack_from('<i', b, end)[0] if end + 4 <= len(b) else 0
+                end += 4 + (56 if cooked else 0)
         if native == 'UserDefinedEnum':
             cnt = struct.unpack_from('<i', b, end)[0]
             end += 4 + 16 * cnt + 1
