@@ -18,6 +18,7 @@ import unittest
 
 import runscript
 import runvm
+import asgslot  # the machine-wide AssetGen queue
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, '..', '..'))
@@ -103,7 +104,7 @@ class RcOracleTests(unittest.TestCase):
             os.makedirs(os.path.dirname(src), exist_ok=True)
             shutil.copy(os.path.join(REPO, 'BpMods', 'RC', mod + '.cpp'), src)
             folder = os.path.join(cls.out, 'RogueCore', 'Content', '_ElytrasMods', mod)
-            run = subprocess.run([EXE, 'compile', src, API, folder], capture_output=True, text=True)
+            run = asgslot.run([EXE, 'compile', src, API, folder], capture_output=True, text=True)
             assert run.returncode == 0, run.stdout + run.stderr
             cls.base[mod] = os.path.join(folder, mod)
 
