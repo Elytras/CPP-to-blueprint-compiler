@@ -476,6 +476,8 @@ def game_structs(own, content):
                         st.inits[n] = str(struct.unpack("<i", v)[0])
                     elif t["type"] == "FloatProperty":
                         st.inits[n] = repr(struct.unpack("<f", v)[0]) + "f"
+                    elif t["type"] == "DoubleProperty":     # a UE5 Blueprint's real (none on 4.27)
+                        st.inits[n] = repr(struct.unpack("<d", v)[0])
                     elif t["type"] == "ByteProperty" and t.get("enum") == "None" and types.get(n) == "uint8":
                         st.inits[n] = str(v[0])
                     else:
@@ -532,9 +534,36 @@ def struct_defaults(content, path):
     ex = [i for i in range(len(p.exports)) if p.class_of(i + 1) == "UserDefinedStruct"] if p else []
     if not ex:
         return "no package"
-    # ponytail: an unversioned package's default instance is values in the struct's property order, which the dump does
-    # not record (S40); decoding it is the "unversioned" follow-up.
-    return "unversioned defaults" if p.struct(ex[0]).defaults is None else p.struct(ex[0]).defaults
+    st = p.struct(ex[0])
+    if st.defaults is not None:
+        return st.defaults
+    # An unversioned package's default instance (RogueCore's): values in the struct's property order, decoded against
+    # its own package's properties and the usmap's native structs (unversioned.py), else left out.
+    if UNVERSIONED is None:
+        return "unversioned defaults"
+    import unversioned
+    try:
+        return unversioned.rows(UNVERSIONED.struct_defaults(p, ex[0], st.defaults_at))
+    except unversioned.Undecodable:
+        return "unversioned defaults"
+
+
+UNVERSIONED = None      # an unversioned.Decoder over the dump's usmap, for a UE5 game's own packages (main, --game)
+
+
+def object_tags(p, i):
+    """Export i's tags (Package.tags); for an unversioned package (RogueCore's own) its values decoded against the
+    dump's usmap, as the same rows (unversioned.rows), or None where they cannot be read: no usmap, or a value the
+    decoder does not know (a struct with a native serializer it has no entry for)."""
+    if not p.unversioned_props:
+        return p.tags(i)
+    if UNVERSIONED is None:
+        return None
+    import unversioned
+    try:
+        return unversioned.rows(UNVERSIONED.checked(p, i))
+    except unversioned.Undecodable:
+        return None
 
 
 def game_package(content, path):
@@ -1990,7 +2019,10 @@ def scan_game(content, container_members):
                     # it points at: the join map_subobjects cannot make by type where two subobjects fit.
                     sup = p.path(e["super"]) if e["super"] < 0 else ""
                     if sup.startswith("/Script/") and 0 < st.cdo <= len(p.exports):
-                        for t in p.tags(st.cdo - 1):
+                        tags = object_tags(p, st.cdo - 1)
+                        if tags is None:
+                            unread.append(p.path(st.cdo))
+                        for t in tags or ():
                             v = struct.unpack_from("<i", t["value"])[0] if t["type"] == "ObjectProperty" and t["size"] == 4 else 0
                             o = p.obj(v)
                             if v > 0 and o["outer"] == st.cdo and o["flags"] & RF_DEFAULT_SUBOBJECT \
@@ -2248,8 +2280,14 @@ def main():
     import invariants
     invariants.GAME_CONTENT[:] = game_dir or []      # where Package.resolve finds a mod pak's /Game import
     sdk_dir, out_dir = args[0], args[1]
-    global UE5
+    global UE5, UNVERSIONED
     UE5 = dump_identity(sdk_dir)[0] != "4.27"
+    if UE5 and game_dir:
+        # A UE5 game's own packages hold unversioned properties: read against the dump's usmap (unversioned.py)
+        import unversioned
+        usmap = unversioned.find_usmap(sdk_dir)
+        UNVERSIONED = unversioned.Decoder(unversioned.Usmap(usmap)) if usmap else None
+        print("  unversioned values: %s" % (usmap or "no usmap beside the dump, so no CDO values or struct defaults"))
 
     # The enums and structs a mod's own C++ declares in its package's namespace (EEE's Game::_ElytrasMods::EEE_lib::
     # EModuleType): an extracted mod pak (--game) holds their packages too, and a second definition would clash.
