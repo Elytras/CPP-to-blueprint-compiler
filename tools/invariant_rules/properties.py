@@ -753,6 +753,23 @@ def tag_header_cooked(pkg):
                     if n[3] < 0: yield i, 'tag %s.%s: ArrayIndex %d' % (t[0], n[0], n[3])
 
 
+@rule
+def tag_type_names_struct(pkg):
+    """On 5.x a StructProperty tag, and an array or set of StructProperty, names its struct in the tag's type tree.
+    FStructProperty::CanSerializeFromTypeName matches the struct by that parameter (5.6 PropertyStruct.cpp 601-633),
+    which FArrayProperty's and FSetProperty's ask of the inner type (PropertyArray.cpp 1415-1425, PropertySet.cpp
+    1108-1118), and 5.6 reads no inner tag after an array's count to name it otherwise (PropertyArray.cpp 660). A tree
+    without it is a type mismatch: the loader skips the whole value (an InheritableComponentHandler's Records then
+    hold no override, and the child's component keeps the parent's template). Unversioned packages carry no tags."""
+    if not getattr(pkg, 'ue5', False): return
+    for i, tl, _ in tagged(pkg):
+        for t in tl:
+            if t['type'] == 'StructProperty' and t.get('struct') in (None, '', 'None'):
+                yield i, 'tag %s: a StructProperty whose type tree names no struct' % t['name']
+            elif t['type'] in ('ArrayProperty', 'SetProperty') and t.get('inner') == 'StructProperty' and not t.get('struct'):
+                yield i, 'tag %s: an %s of StructProperty whose type tree names no struct' % (t['name'], t['type'])
+
+
 # ---- container values, element by element, where every element has a fixed size
 
 def _fixed(p):

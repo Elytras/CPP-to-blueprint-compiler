@@ -54,6 +54,9 @@ public:
     /* Where the first tag list written straight into this archive ends (past its None): an export's own properties.
        UE5's export row records it (ScriptSerializationEndOffset). Set by TagEnd. */
     int64 PropsEnd = -1;
+    /* UE5: the struct an array of structs written here holds (StructArray), for its tag's type tree: 5.6 has no inner
+       tag to name it, and Tag's callers name only the inner type, StructProperty. */
+    std::string ArrayStruct;
 
 private:
     FPackage* Pkg = nullptr;
@@ -81,7 +84,9 @@ std::string TagId(const std::string& Type);
 void TagBool(FArc& Ar, const std::string& Name, bool Value);
 
 /* An array of structs as the cook writes one: the count, one inner FPropertyTag whose Size is all the elements' bytes,
-   then the elements, each written whole (no defaults to leave a field out against). */
+   then the elements, each written whole (no defaults to leave a field out against). On UE5 there is no inner tag
+   (5.6 PropertyArray.cpp 660): the count, then the elements, and the struct goes into the tag's type tree (V.ArrayStruct,
+   which Tag reads). */
 void StructArray(FArc& V, const std::string& Name, const std::string& StructName, int32 Count, const FArc& Elements);
 
 inline void TagEnd(FArc& Ar)

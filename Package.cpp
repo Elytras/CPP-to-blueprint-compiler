@@ -201,9 +201,9 @@ void FArc::Guid(const uint32 (&G)[4])
 /* 5.6 FPropertyTag (PropertyTag.cpp, PROPERTY_TAG_COMPLETE_TYPE_NAME): the type is an FPropertyTypeName, a pre-order
    list of (FName, int32 inner count) nodes, and a flags byte follows the size. The loader matches a struct or an
    enum by the name in the first parameter only (CanSerializeFromTypeName), so the package node AddPath would add
-   after it is left out. ponytail: no struct guid node and no BinaryOrNative flag, which only the editor reads; an
-   array or set of structs also needs the struct's name here (5.6 has no inner tag), which Tag's callers do not pass
-   yet (S40 step 4). */
+   after it is left out. ponytail: no struct guid node and no BinaryOrNative flag, which only the editor reads. An
+   array of structs names its struct here too, since 5.6 has no inner tag (FArrayProperty::CanSerializeFromTypeName
+   matches the inner type's parameter, else the loader skips the whole value): Tag takes it off StructArray. */
 namespace
 {
 constexpr uint8 kTagHasArrayIndex = 0x01;
@@ -237,6 +237,12 @@ void TagBool(FArc& Ar, const std::string& Name, bool Value)
 void StructArray(FArc& V, const std::string& Name, const std::string& StructName, int32 Count, const FArc& Elements)
 {
     V.I32(Count);
+    if (IsUE5())
+    {
+        V.ArrayStruct = StructName;
+        V.Append(Elements);
+        return;
+    }
     V.Name(Name);
     V.Name("StructProperty");
     V.I32(int32(Elements.B.size()));
@@ -289,7 +295,11 @@ void Tag(FArc& Ar, const std::string& Name, const std::string& Type,
                                          && StructName != "None"))
             Tree.Kids.push_back({ StructName, {} });
         else if (Type == "ArrayProperty" || Type == "SetProperty")
+        {
             Tree.Kids.push_back({ TagId(StructName), {} });
+            if (StructName == "StructProperty" && !Scratch.ArrayStruct.empty())
+                Tree.Kids.back().Kids.push_back({ Scratch.ArrayStruct, {} });
+        }
         else if (Type == "MapProperty")
         {
             const size_t Comma = StructName.find(',');
