@@ -10,7 +10,7 @@ As a module: run(base, function, **parms) -> (return value, locals)."""
 import copy, math, struct, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import uasset_io
-from uasset import W
+from uasset import W, W5
 
 FLOW_OPS = {6, 7, 0x4C, 0x4D, 0x4E, 0x4F}
 
@@ -124,7 +124,72 @@ class P(W):
             out.append(a)
 
 
+def ue5_of(base, _cache={}):
+    """Whether base is a UE5 package (LegacyFileVersion -8 or below, as RogueCore's 5.6 ones are): its script is then
+    read with the 5.6 operands (P5), its parameters and locals off invariants.Package, and the natives only 5.6 has
+    answered from MATH5 / OUTS5. A 4.27 package takes none of that: what it runs is what it ran before S40's port."""
+    if base not in _cache:
+        with open(base + '.uasset', 'rb') as f: _cache[base] = uasset_io.summary(f.read())['ue5']
+    return _cache[base]
+
+
+# ECastToken on 5.6 (Script.h 319-323), renumbered from 4.27's: ObjectToBool and InterfaceToBool by 4.27's numbers,
+# which ev already answers, and the two real casts by name.
+CAST5 = {1: 0x47, 2: 0x49, 3: 'DoubleToFloat', 4: 'FloatToDouble'}
+
+
+class P5(P, W5):
+    """P over the 5.6 operands (ScriptSerialization.h): EX_DoubleConst 0x37, the LWC vector / rotator / transform
+    consts of doubles, EX_Vector3fConst 0x41, EX_NothingInt32 0x0C, EX_BitFieldConst 0x11, and EX_Cast 0x38's 5.6
+    tokens. Every other op goes to P.node as it is then (runvm extends it), whose sub-expressions come back here."""
+    def node(s):
+        op, mem = s.b[s.o], s.mem
+        if op not in (0x0C, 0x11, 0x22, 0x23, 0x2B, 0x37, 0x38, 0x41): return P.node(s)
+        s.u8()
+        n = Node(op, mem)
+        xyz = lambda read, names='X Y Z': dict(zip(names.split(), (read(), read(), read())))
+        if op == 0x37: n.val = s.f64()
+        elif op == 0x22: n.val = xyz(s.f64)
+        elif op == 0x23: n.val = xyz(s.f64, 'Pitch Yaw Roll')
+        elif op == 0x41: n.val = xyz(s.f32)
+        elif op == 0x2B:                                             # rotation (a quat), translation, scale: doubles
+            n.val = {'Rotation': dict(zip('XYZW', (s.f64(), s.f64(), s.f64(), s.f64()))),
+                     'Translation': xyz(s.f64), 'Scale3D': xyz(s.f64)}
+        elif op == 0x0C: n.val = s.i32()
+        elif op == 0x11: n.val = (s.fieldpath().split('@')[0], s.u8())
+        elif op == 0x38:
+            cast = s.u8()
+            n.val = CAST5.get(cast, cast)
+            n.kids.append(s.node())
+        return n
+
+
+def _struct5(base, function):
+    """invariants.Package's UStruct body of export `function` of a UE5 package, read fresh (a test may recompile the
+    package in place); StopIteration when there is no such export, as params_of's lookup raises on 4.27."""
+    import invariants
+    pkg = invariants.Package(base)
+    i = pkg.find(function)
+    if i is None: raise StopIteration(function)
+    return pkg, i, pkg.struct(i)
+
+
+def _script5(base, function):
+    """A 5.6 function's statements: the script lies where its UStruct body says (no search for the size fields as on
+    4.27), and the walk must end on both of the header's sizes, on disk and in memory."""
+    try: pkg, i, st = _struct5(base, function)
+    except StopIteration: raise SystemExit('%s: no such export' % function)
+    if st is None or not st.script_disk: raise SystemExit('%s: no script found' % function)
+    t, end, stmts = P5(pkg.blob(i), st.script_at, pkg.names, pkg.dumps_imports, pkg.dumps_exports), st.script_at + st.script_disk, []
+    while t.o < end: stmts.append(t.node())
+    if (t.o, t.mem) != (end, st.script_mem):
+        raise SystemExit('%s: the walk ends at disk %d mem %d, the header says %d / %d'
+                         % (function, t.o - st.script_at, t.mem, st.script_disk, st.script_mem))
+    return stmts
+
+
 def script_of(base, function):
+    if ue5_of(base): return _script5(base, function)
     ua, ue, total, names, imports, exports = uasset_io.load(base)
     for e in exports:
         if e['name'] != function: continue
@@ -148,6 +213,8 @@ def params_of(base, function, flag=0x80):
     AssetGen cooked it before it named such a parameter P<index>) is listed as '': the VM fills a callee's parameters
     by their order, so it keeps its place."""
     import re
+    if ue5_of(base):
+        return [p.name for p in _struct5(base, function)[2].props if p.flags & flag and not p.flags & 0x400]
     exports = uasset_io.load(base)[5]
     idx = next(i for i, e in enumerate(exports) if e['name'] == function)
     out = tool_output('dumpstruct.py', base, idx)
@@ -159,6 +226,9 @@ def props_of(base, function, _cache={}):
     """The function's own properties (parms and locals), name -> FProperty class, off dumpstruct.py's top-level lines.
     An EnumProperty over a byte (an enum class) reads as the ByteProperty it is to the VM."""
     import re
+    if (base, function) not in _cache and ue5_of(base):
+        _cache[base, function] = {p.name: 'ByteProperty' if (p.type, p.elem_size) == ('EnumProperty', 1) else p.type
+                                  for p in _struct5(base, function)[2].props}
     if (base, function) not in _cache:
         exports = uasset_io.load(base)[5]
         idx = next(i for i, e in enumerate(exports) if e['name'] == function)
@@ -253,6 +323,9 @@ def _tag_value(pkg, i, t, sp, q, before, depth):
     """(decoded, value) of one tagged value of property q: ints, floats, bools, enums, names, strings, an IMMUTABLE engine
     struct (its non-zero members), a UserDefinedStruct (loaded over what the member held), an array of those."""
     ty, b = t['type'], bytes(t['value'])
+    if getattr(pkg, 'ue5', False):
+        decoded = _tag_value5(pkg, i, t, sp, q, depth)
+        if decoded[0]: return decoded
     if ty == 'StructProperty' and q.type == 'StructProperty' and t.get('struct') in IMMUTABLE:
         fmt, members = IMMUTABLE[t['struct']]
         if len(b) != struct.calcsize(fmt): return False, None
@@ -283,6 +356,94 @@ def _tag_value(pkg, i, t, sp, q, before, depth):
             for _ in range(n): s, o = _fstring(b, o); out.append(s)
             return True, out
     return False, None
+
+
+# S40: on UE5 the LWC structs hold doubles; the rest of IMMUTABLE is as on 4.27.
+IMMUTABLE5 = {'Vector': ('<ddd', 'X Y Z'), 'Vector2D': ('<dd', 'X Y'), 'Vector4': ('<dddd', 'X Y Z W'),
+              'Rotator': ('<ddd', 'Pitch Yaw Roll'), 'Quat': ('<dddd', 'X Y Z W')}
+
+
+def _tag_value5(pkg, i, t, sp, q, depth):
+    """(decoded, value) of what a 5.6 tag holds that _tag_value does not read: an LWC struct of doubles, the containers
+    (an array, a set, a map: their elements as below) and a soft path. (False, None) leaves it to _tag_value. A
+    container's value is its elements and nothing else on 5.6 (no inner tag); a set and a map lead with the count of
+    elements to remove, 0 in a cooked default."""
+    ty, b = t['type'], bytes(t['value'])
+    if ty == 'StructProperty' and q.type == 'StructProperty' and t.get('struct') in IMMUTABLE:
+        fmt, members = IMMUTABLE5.get(t['struct'], IMMUTABLE[t['struct']])
+        if len(b) != struct.calcsize(fmt): return False, None
+        return True, {m: x for m, x in zip(members.split(), struct.unpack(fmt, b)) if x}
+    if ty in ('SoftObjectProperty', 'SoftClassProperty'): return True, _soft_path5(pkg, b, 0)[0]
+    if ty not in ('ArrayProperty', 'SetProperty', 'MapProperty') or q.type != ty: return False, None
+    o = 4 if ty != 'ArrayProperty' else 0
+    n, o = struct.unpack_from('<i', b, o)[0], o + 4
+    out = {} if ty == 'MapProperty' else []
+    for _ in range(n):
+        k, o = _elem5(pkg, i, t, sp, q.subs[0], b, o, depth)
+        if k is _UNREAD: return False, None
+        if ty != 'MapProperty':
+            out.append(k); continue
+        v, o = _elem5(pkg, i, t, sp, q.subs[1], b, o, depth)
+        if v is _UNREAD: return False, None
+        out[k] = v
+    return True, out
+
+
+_UNREAD = object()
+
+
+def _elem5(pkg, i, t, sp, e, b, o, depth):
+    """(value, offset past it) of one container element of inner property e at b[o:], as 5.6 serializes an item
+    (FProperty::SerializeItem in a tagged archive): numbers raw, an FName as its index and number, an enum by its
+    enumerator's FName, an IMMUTABLE struct binary, a UserDefinedStruct as a tag list ending in None. _UNREAD where it
+    is none of those."""
+    raw = {'IntProperty': '<i', 'Int64Property': '<q', 'DoubleProperty': '<d', 'FloatProperty': '<f', 'BoolProperty': '<?',
+           'UInt32Property': '<I', 'Int16Property': '<h', 'Int8Property': '<b'}.get(e.type)
+    if e.type == 'ByteProperty' and not e.ref: raw = '<B'
+    if raw: return struct.unpack_from(raw, b, o)[0], o + struct.calcsize(raw)
+    if e.type == 'NameProperty': return _name(pkg, b, o), o + 8
+    if e.type == 'StrProperty': return _fstring(b, o)
+    if e.type in ('SoftObjectProperty', 'SoftClassProperty'): return _soft_path5(pkg, b, o)
+    if e.type in ('ByteProperty', 'EnumProperty'):
+        ref = e.ref if e.type == 'ByteProperty' else e.enum
+        decoded, v = _enumerator(pkg, sp.obj(ref)['name'] if ref else t.get('enum', ''), sp, e, _name(pkg, b, o))
+        return (v if decoded else _UNREAD), o + 8
+    if e.type != 'StructProperty' or not e.ref: return _UNREAD, o
+    name = sp.obj(e.ref)['name']
+    if name in IMMUTABLE:
+        fmt, members = IMMUTABLE5.get(name, IMMUTABLE[name])
+        return {m: x for m, x in zip(members.split(), struct.unpack_from(fmt, b, o)) if x}, o + struct.calcsize(fmt)
+    try: at = sp.resolve(e.ref)
+    except Exception: at = None
+    if not at or at[0].class_of(at[1] + 1) != 'UserDefinedStruct': return _UNREAD, o
+    tl = pkg.tags(i, t['at'] + o)
+    v = _initialized(sp, e, depth + 1) or {}
+    _load_tags(pkg, i, tl, at[0], at[0].struct(at[1]), v, depth + 1)
+    return v, tl.end - t['at']
+
+
+def _soft_path5(pkg, b, o):
+    """(the path as its string, offset past it) of a 5.6 FSoftObjectPath: an FTopLevelAssetPath (package FName, asset
+    FName) and the SubPathString (SoftObjectPath.cpp ToString: Package.Asset[:SubPath]); '' for a null one."""
+    package, asset = _name(pkg, b, o), _name(pkg, b, o + 8)
+    sub, end = _fstring(b, o + 16)
+    if package == 'None': return '', end
+    return package + ('.' + asset if asset != 'None' else '') + (':' + sub if sub else ''), end
+
+
+def class_defaults(base, cls=None):
+    """name -> value of what the class default object of base's class (cls, else <base name>_C) holds off its tags, as
+    _load_tags reads a UserDefinedStruct's defaults: what `invoke Default__<Class>` reads in game, and what NewObject
+    copies into a new object. A member no tag sets, or whose value is not decoded, is left out (it reads zero). Pass it
+    as run()'s self_vars, or as VM(base, **class_defaults(base))."""
+    import invariants
+    pkg = invariants.Package(base)
+    cls = cls or os.path.basename(base) + '_C'
+    k, cdo = pkg.find(cls), pkg.find('Default__' + cls)
+    if k is None or cdo is None: raise SystemExit('%s: no class %s with a default object' % (base, cls))
+    v = {}
+    _load_tags(pkg, cdo, pkg.tags(cdo), pkg, pkg.struct(k), v, 0)
+    return v
 
 
 def _enumerator(pkg, enum, sp, q, name):
@@ -365,7 +526,8 @@ NATIVE_REFS = {'Conv_TextToString': (0,), 'Array_Append': (0, 1), 'Array_Identic
                'NotEqual_SoftObjectReference': (0, 1),
                # KismetNodeHelperLibrary's `int32& Data`: P_GET_PROPERTY_REF, the place it writes
                'MarkBit': (0,), 'ClearBit': (0,), 'ClearAllBits': (0,)}
-CONSTS = {0x17, 0x1D, 0x1E, 0x1F, 0x21, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x34, 0x35}
+CONSTS = {0x17, 0x1D, 0x1E, 0x1F, 0x21, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x34, 0x35,
+          0x22, 0x23, 0x2B, 0x37, 0x41}     # the last five: 5.6 (P5)
 
 
 def native_refs(n):
@@ -542,6 +704,58 @@ MATH.update({
     'EqualEqual_ObjectObject': lambda a, b: a == b, 'NotEqual_ObjectObject': lambda a, b: a != b, 'IsValid': bool,
     'GetFSDGameState': lambda world: GAME_STATE, 'PostGameMessage': MESSAGES.append, 'GetTickableWhenPaused': lambda: False,
 })
+
+
+# S40: what a UE5 package's script calls that MATH does not answer. Only a UE5 package reaches these (ue5_of), so a 4.27
+# run, and a runvm test's fake of the same name (runvm's natives win over MATH), are as they were. A struct is a dict of
+# its members (runscript's) or EX_StructConst's members in order (runvm's Struct, a list); a vector's members are reals.
+def _members(v, names):
+    if isinstance(v, dict): return tuple(v.get(m, 0.0) for m in names.split())
+    if isinstance(v, list): return tuple(list(v) + [0.0] * len(names.split()))[:len(names.split())]
+    return (0.0,) * len(names.split())
+
+
+def _vec(x, y, z): return {'X': x, 'Y': y, 'Z': z}
+def _xyz(v): return _members(v, 'X Y Z')
+def _single(v): return struct.unpack('<f', struct.pack('<f', v))[0]       # a native float result, 4 bytes
+
+
+def _safe_normal(v, tolerance):
+    """FVector::GetSafeNormal (Vector.h): itself when its squared length is 1, zero under the tolerance, else scaled by
+    InvSqrt, which is 1 / sqrt for a double (FGenericPlatformMath::InvSqrt)."""
+    x, y, z = _xyz(v)
+    sq = x * x + y * y + z * z
+    if sq == 1.0: return _vec(x, y, z)
+    if sq < tolerance: return _vec(0.0, 0.0, 0.0)
+    k = 1.0 / math.sqrt(sq)
+    return _vec(x * k, y * k, z * k)
+
+
+def _point_line_distance(point, origin, direction):
+    """UKismetMathLibrary::GetPointDistanceToLine -> FMath::PointDistToLine (UnrealMath.cpp): the distance to the point
+    on the line nearest it, along the direction's safe normal; a native float."""
+    d = _xyz(_safe_normal(direction, 1e-8))
+    p, o = _xyz(point), _xyz(origin)
+    t = sum((pi - oi) * di for pi, oi, di in zip(p, o, d))
+    return _single(math.sqrt(sum((oi + di * t - pi) ** 2 for pi, oi, di in zip(p, o, d))))
+
+
+MATH5 = {
+    'LessEqual_DoubleDouble': lambda a, b: a <= b, 'GreaterEqual_DoubleDouble': lambda a, b: a >= b,
+    'EqualEqual_DoubleDouble': lambda a, b: a == b, 'Conv_DoubleToString': sanitize_float,
+    'MakeVector': _vec, 'VSize': lambda v: math.sqrt(sum(c * c for c in _xyz(v))),
+    'Dot_VectorVector': lambda a, b: sum(x * y for x, y in zip(_xyz(a), _xyz(b))),
+    'Add_VectorVector': lambda a, b: _vec(*[x + y for x, y in zip(_xyz(a), _xyz(b))]),
+    'Subtract_VectorVector': lambda a, b: _vec(*[x - y for x, y in zip(_xyz(a), _xyz(b))]),
+    'Multiply_VectorVector': lambda a, b: _vec(*[x * y for x, y in zip(_xyz(a), _xyz(b))]),
+    'Multiply_VectorFloat': lambda a, k: _vec(*[x * k for x in _xyz(a)]),      # 5.6 kept the name; k is a double
+    'Normal': _safe_normal, 'GetPointDistanceToLine': _point_line_distance,
+    'Conv_SoftObjectReferenceToString': lambda p: p or '',                     # a soft path is its string here
+}
+# ...and the natives that write through a reference parameter, which see their argument nodes as CONTAINERS do:
+# FLinearColor::BreakColor (KismetMathLibrary.inl) writes each float& from the color's own members.
+OUTS5 = {'BreakColor': lambda ev, store, a: [store(a[k + 1], m) for k, m in enumerate(_members(ev(a[0]), 'R G B A'))
+                                             if k + 1 < len(a)] and None}
 
 
 # Container library calls see their argument NODES, so an out-parm can be written. A TSet is a list of
@@ -796,6 +1010,7 @@ def run(base, function, self_vars=None, **parms):
     flow = []
     self_vars = self_vars if self_vars is not None else {}
     types = props_of(base, function)
+    ue5 = ue5_of(base)
 
     def addressable(n):
         if n.op in (0x42, 0x6B) and n.kids[0].op not in ADDRESSABLE:
@@ -819,6 +1034,8 @@ def run(base, function, self_vars=None, **parms):
             return env.get(n.val, 0)
         if o == 1: return self_vars.get(n.val, 0)
         if o in (0x1D, 0x1E, 0x24, 0x2C, 0x35, 0x21): return n.val
+        if o == 0x37: return n.val                                   # P5's: a double; the LWC struct consts a dict
+        if o in (0x22, 0x23, 0x2B, 0x41): return copy.deepcopy(n.val)
         if o == 0x42 and n.kids[0].op == 0x6B and scratch_view(n.kids[0].kids[0]) and view_of(n.val):
             k = n.kids[0]                                            # a TArray at the address the view's element is at
             return MemArray(ev(k.kids[0].kids[0])['Data'] + ev(k.kids[1]) * view_of(k.kids[0].val)[0], view_of(n.val))
@@ -843,6 +1060,8 @@ def run(base, function, self_vars=None, **parms):
         if o == 0x29: return ev(n.kids[0]) if n.kids else ''
         if o == 0x17: return SELF
         if o in (0x2A, 0x2D): return None
+        if o == 0x38 and n.val == 'DoubleToFloat': return _single(ev(n.kids[0]))   # 5.6's EX_Cast of a real
+        if o == 0x38 and n.val == 'FloatToDouble': return ev(n.kids[0])
         if o == 0x38:                                                # CST_ObjectToBool / CST_InterfaceToBool: not null
             if n.val not in (0x47, 0x49): raise SystemExit('unsupported PrimitiveCast %#x at mem %d' % (n.val, n.mem))
             return ev(n.kids[0]) not in (None, 0)
@@ -888,8 +1107,10 @@ def run(base, function, self_vars=None, **parms):
             # wrapper StructProperty: a bare container local is left as it was.
             return CONTAINERS[n.val](ev, lambda d, v: d is n.kids[2] or store(d, v), n.kids)
         if o in (0x1C, 0x46, 0x68) and n.val in CONTAINERS: return CONTAINERS[n.val](ev, store, n.kids)
+        if o in (0x1C, 0x46, 0x68) and ue5 and n.val in OUTS5 and n.val not in MATH: return OUTS5[n.val](ev, store, n.kids)
         if o in (0x1C, 0x46, 0x68):
             fn = MATH.get((base, getattr(n, 'imp', None))) or MATH.get(n.val)    # one package can import two classes' Fn
+            fn = fn or (MATH5.get(n.val) if ue5 else None)
             if fn is None: raise SystemExit('unsupported call %s (in %s of %s)' % (n.val, function, base))
             args = [ev(a) for a in n.kids]
             if n.val.endswith('_Int64Int64'):
@@ -969,7 +1190,7 @@ def run(base, function, self_vars=None, **parms):
             if r.op != 0xB: fits('ReturnValue', r)
             v = ev(r) if r.op != 0xB else None
             return (list(v) if isinstance(v, MemArray) else v), env     # execReturn copies into the result buffer
-        elif o == 0xB: pass
+        elif o in (0xB, 0x0C): pass                                  # EX_NothingInt32 (5.6) does nothing either
         elif o in (0x31, 0x39, 0x3B):                                # empties the variable, then adds each element
             elems = [ev(e) for e in n.kids[1:]]
             if o != 0x31 and n.val != len(elems) // (2 if o == 0x3B else 1):

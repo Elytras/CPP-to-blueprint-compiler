@@ -124,6 +124,7 @@ class VM:
     def __init__(s, base, natives=None, isa=None, objects=None, **self_vars):
         s.base, s.natives, s.objects = base, dict(natives or {}), objects if objects is not None else {}
         s.exports = {e['name'] for e in dumpexp.load(base)[5]}
+        s.ue5 = runscript.ue5_of(base)  # a 5.6 package: its 5.6-only natives come from runscript.MATH5 / OUTS5
         s.self = Obj(os.path.basename(base) + '_C', **self_vars)
         # The class default object, which a static call runs on (an EX_ObjectConst of it): this VM's self.
         s.objects.setdefault('Default__' + s.self.cls, s.self)
@@ -230,7 +231,10 @@ class VM:
             if o == 0x17: return ctx                       # P_THIS: a context's object when it is the context's expression
             if o == 0x2A: return None
             if o == 0x20: return s.objects.get(n.val, n.val)
-            if o in (0x1D, 0x1E, 0x1F, 0x34, 0x24, 0x2C, 0x35, 0x21, 0x5B): return n.val
+            if o in (0x1D, 0x1E, 0x1F, 0x34, 0x24, 0x2C, 0x35, 0x21, 0x5B, 0x37): return n.val
+            if o in (0x22, 0x23, 0x2B, 0x41): return copy.deepcopy(n.val)      # 5.6's LWC struct consts (runscript.P5)
+            if o == 0x38 and n.val == 'DoubleToFloat': return runscript._single(ev(n.kids[0]))
+            if o == 0x38 and n.val == 'FloatToDouble': return ev(n.kids[0])
             if o == 0x67: return ev(n.kids[0])                              # SoftObjectConst: its path
             if o == 0x4B: return ('delegate', n.val, me)                   # EX_InstanceDelegate binds Stack.Object
             if o in (0x25, 0x26): return o - 0x25
@@ -331,6 +335,10 @@ class VM:
                     return None
                 if name in runscript.CONTAINERS: return runscript.CONTAINERS[name](ev, store, n.kids)
                 if name in runscript.MATH: return runscript.MATH[name](*[ev(a) for a in n.kids])
+                if s.ue5 and name not in s.natives and name in runscript.OUTS5:      # a test's fake wins here too
+                    return runscript.OUTS5[name](ev, store, n.kids)
+                if s.ue5 and name not in s.natives and name in runscript.MATH5:
+                    return runscript.MATH5[name](*[ev(a) for a in n.kids])
                 vals = [ev(a) for a in n.kids]
                 s.log.append((name, ctx, vals))
                 if name in s.natives: return s.natives[name](s, ctx, *vals)
@@ -446,7 +454,7 @@ class VM:
                 else:
                     for e in elems: runscript._set_add(v, e)
                 store(n.kids[0], v)
-            elif o != 0xB: ev(n)
+            elif o not in (0xB, 0x0C): ev(n)              # EX_NothingInt32 (5.6) does nothing, as EX_Nothing
         raise SystemExit('vm: runaway loop in ' + fn)
 
     def fire(s, i=0, result=None):
