@@ -10002,6 +10002,7 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
     const Json* Receiver = nullptr;     // a forwarded method's object, first among the arguments (UObject::GetOuter)
     uint64 OutArrays = 0;               // a native callee's out TArray parameters (OutArrays.json)
     uint64 ValueRefs = 0;               // a UeApi callee's const references spelled by value (ValueRefs.json)
+    uint32 EventFns = 0;                // a native callee's EFunctionFlags when it is a BlueprintEvent (Events.json)
     if (K == "CXXMemberCallExpr")
     {
         if (Kind(*Callee) != "MemberExpr") { *Err = "TODO: unimplemented callee " + Kind(*Callee); return false; }
@@ -10446,6 +10447,15 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
         Out.bStrongOnFrame = Out.bFrameHeld || (bStatic && Called->IsNative() && MethodName == "SpawnObject");
         if (!Out.bScript) OutArrays = OutArraysOf(CalleePackage, CalleeName, UeNameOf(Called, MethodName));
         if (Called->bUeApi) ValueRefs = ValueRefsOf(CalleePackage, CalleeName, UeNameOf(Called, MethodName));
+        // the native class that declares it says whether it is an event (FillRefParms): the nearest one, as UHT's
+        for (const FRecord* A = Called; A; A = A->Base.empty() ? nullptr : Find(A->Base))
+            if (A->IsNative() && A->Methods.count(MethodName))
+            {
+                const auto E = EventFlags.find(A->UePackage.substr(A->UePackage.rfind('/') + 1) + "." + A->UeName + "."
+                                               + UeNameOf(A, MethodName));
+                if (E != EventFlags.end()) EventFns = E->second;
+                break;
+            }
         /* A Blueprint static needs the CDO context; EX_CallMath finds it itself for a native, but never asks the
            callspace an authority-only or cosmetic one has (KismetCompilerVMBackend.cpp 1222-1231): that one is called
            through CallFunction on the CDO, as the editor calls it. */
@@ -10604,19 +10614,25 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
        on a dedicated server, an RPC it absorbs (CallFunction asks the callspace of these alone, ScriptCore.cpp 976;
        SkipFunction, 764). There a constant or an InstanceDelegate writes through null, so it takes a local as well,
        as the editor's Create Event node keeps its delegate in one. A delegate's and an object's const reference keep
-       their by-value spelling in UeApi, and ValueRefs.json names them: they count where the VM may step them so. */
+       their by-value spelling in UeApi, and ValueRefs.json names them: they count where the VM may step them so.
+       A native class's BlueprintEvent may run as script though its package is /Script/: an implementable one has no
+       FUNC_Native, so CallFunction always sends it to ProcessScriptFunction (ScriptCore.cpp 1031-1033), and a native
+       one called by name runs a Blueprint subclass's override. Either steps its out parameters with no buffer
+       (865-866), on every machine: it is a script callee here. */
     auto FillRefParms = [&] {
         if (Out.Args.size() != Parms.size()) return;
         Out.EmptiedArgs = OutArrays;        // the arguments stand where the UFunction's parameters do
         Out.RefParms.clear();
-        const bool bSkippable = !Out.bScript && FullDecl && (AccessFlagsOf(*FullDecl) | NetFlagsOf(*FullDecl)) != 0;
-        Out.bRefsTakeConst = !Out.bScript && !bSkippable;
+        const bool bRunsScript = Out.bScript
+            || ((EventFns & FUNC_BlueprintEvent) && (!(EventFns & FUNC_Native) || !Out.VirtualName.empty()));
+        const bool bSkippable = !bRunsScript && FullDecl && (AccessFlagsOf(*FullDecl) | NetFlagsOf(*FullDecl)) != 0;
+        Out.bRefsTakeConst = !bRunsScript && !bSkippable;
         ForEach(*FullDecl, [&](const Json& C) {
             if (Kind(C) != "ParmVarDecl") return;
             std::string T = TypeOf(C);
             const size_t At = Out.RefParms.size();
             const bool bRef = (!T.empty() && T.back() == '&')
-                           || ((Out.bScript || bSkippable) && At < 64 && ((ValueRefs >> At) & 1));
+                           || ((bRunsScript || bSkippable) && At < 64 && ((ValueRefs >> At) & 1));
             while (!T.empty() && (T.back() == '&' || T.back() == ' ')) T.pop_back();
             Out.RefParms.push_back(bRef ? StripTypeKeywords(T) : std::string());
         });
@@ -18620,7 +18636,8 @@ bool FCompiler::HoistCallArgs(FCallIR& C, FBlueprintClass& BP, std::vector<FProp
         if (I < C.RefParms.size() && !C.RefParms[I].empty() && !IsStored(C.Args[I])
             && !(C.bRefsTakeConst && IsVmConstant(C.Args[I])))
         {
-            if (C.Args[I].InnerType.empty()) C.Args[I].InnerType = C.RefParms[I];
+            // the local has the parameter's type where the argument's own is none a property can have (nullptr)
+            if (C.Args[I].InnerType.empty() || C.Args[I].K == FArgIR::NullObj) C.Args[I].InnerType = C.RefParms[I];
             if (!HoistOperand(C.Args[I], BP, Locals, OutPre, Err)) return false;
         }
     }

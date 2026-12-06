@@ -922,7 +922,10 @@ def out_args_addressable(pkg):
     may skip (an RPC, authority-only or cosmetic one called through CallFunction): where it is absorbed, SkipFunction
     steps every out parameter's argument with a null result too (ScriptCore.cpp 764-776), and a literal or an
     EX_InstanceDelegate there writes through it - EEE_Spawner's SpawnEnemiesAtLocationWithCallback crashed clients so.
-    The editor would emit a pin's literal there as well; its Create Event node's delegate is a local."""
+    The editor would emit a pin's literal there as well; its Create Event node's delegate is a local. A native class's
+    BlueprintEvent counts as script: an implementable one has no FUNC_Native, so CallFunction sends it to
+    ProcessScriptFunction (ScriptCore.cpp 1031-1033), and a native one called by name (EX_VirtualFunction) runs a
+    Blueprint subclass's override."""
     for i, st in functions(pkg):
         for ctx, n, this in walk_on(pkg, i):
             if n.op not in (0x1B, 0x1C, 0x45, 0x46, 0x68, 0x63): continue
@@ -933,7 +936,8 @@ def out_args_addressable(pkg):
                 if not p.flags & CPF_OutParm: continue
                 stat('out_args_addressable', 'out args')
                 if out_addressable(a): continue
-                if n.op == 0x63 or not f.native:
+                event = f.flags is not None and f.flags & FUNC_BITS['BlueprintEvent']                     and (not f.flags & FUNC_BITS['Native'] or n.op == 0x1B)
+                if n.op == 0x63 or not f.native or event:
                     yield i, 'op %02x at mem %d passes op %02x for out parameter %s of script %s' % (n.op, n.mem, a.op, p.name, f.r)
                 elif f.flags is not None and f.flags & NET_CALLSPACE and n.op != 0x68:
                     yield i, 'op %02x at mem %d passes op %02x for out parameter %s of native %s, which the engine may ' \
