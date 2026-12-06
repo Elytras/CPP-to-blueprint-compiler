@@ -269,12 +269,15 @@ class Package:
         else:
             # An unversioned class whose header counts values (BlueprintGeneratedClass's NumReplicatedProperties ...):
             # their layout is the class's schema, which no table here holds. The body that follows starts with the lazy
-            # guid bool, and is the one start from which it reads to exactly the export's end.
+            # guid bool, and is the one start from which it reads to exactly the export's end with children that are
+            # this struct's own exports and a super that is not (an AnimBlueprint class's header values can read to the
+            # end from a wrong start too: ABP_LootBugTest_C's gave its AnimGraph function as the super).
+            mine = lambda k: 0 < k <= len(s.exports) and s.exports[k - 1]['outer'] == i + 1
             for c in range(tl.header_end, min(len(b) - 8, tl.header_end + UNVERSIONED_SEARCH)):
                 if b[c:c + 4] != bytes(4): continue
                 try: s._struct_body(i, st, Rd(b, c))
                 except (IndexError, ValueError, struct.error, MemoryError, OverflowError): continue
-                if st.end == st.size: break
+                if st.end == st.size and all(map(mine, st.children)) and not mine(st.super): break
             else: raise ValueError('export %d: no struct body found past its unversioned header' % i)
         s._structs[i] = st
         return st
@@ -303,7 +306,8 @@ class Package:
         elif st.kind in ('UserDefinedStruct', 'ScriptStruct'):
             st.struct_flags = r.u32()
             status = s.tag(i, 'Status')
-            if s.unversioned_props: st.defaults, r.o = None, len(b)     # the default instance is unversioned too: opaque
+            st.defaults_at = r.o
+            if s.unversioned_props: st.defaults, r.o = None, len(b)     # the default instance is unversioned: unversioned.py
             elif st.kind == 'UserDefinedStruct' and (not status or s.names[struct.unpack_from('<i', status['value'])[0]]
                                                    .endswith('UDSS_UpToDate')):
                 st.defaults = s.tags(i, r.o)                # the default instance, UUserDefinedStruct::Serialize
