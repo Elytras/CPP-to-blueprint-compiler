@@ -1278,9 +1278,13 @@ struct FArgIR
     bool B = false;
     bool bWide = false;     // Str: emit EX_UnicodeStringConst
     /* UE5 only (S40), where a Blueprint real is a double: Float, a constant for a native `float` parameter
-       (EX_FloatConst); Field / Member, a native 4-byte float property; any other, a value already a 4-byte float. */
+       (EX_FloatConst); Field / Member, a native 4-byte float property; Index, an element of a bSingleElems array; any
+       other, a value already a 4-byte float. */
     bool bSingle = false;
-    std::string S;          // Str: the literal; Field/Local/LocalOut/Member: the property name; Delegate: the bound function
+    /* UE5 only (S40): Field / Member, a native TArray<float> (or one laid over memory, ArrayThrough), whose elements are
+       4-byte floats. Only an index, its methods and a range-for take it (AllowSingleElems); an element is bSingle. */
+    bool bSingleElems = false;
+    std::string S;         // Str: the literal; Field/Local/LocalOut/Member: the property name; Delegate: the bound function
     FIndex Owner;           // Field: declaring class; Member / StructLit: the struct; ObjConst / DynCast: the class (locals are owned by the function, resolved at emit)
     EExprToken LetOp = EX_Let;
     EExprToken CastOp = EX_DynamicCast;     // DynCast: which class cast
@@ -1342,8 +1346,8 @@ bool IsContainerType(const std::string& T)
 }
 
 /* UE5: a native container whose elements are 4-byte floats (TArray<float>, TMap<FName, float>). Its element property is a
-   FloatProperty where the mod's float is a double, and the VM copies the property's own size, so it is refused, not
-   converted (S40). */
+   FloatProperty where the mod's float is a double, and the VM copies the property's own size. A TArray<float> is taken
+   element by element (FArgIR::bSingleElems); a TSet or TMap of them is refused (S40). */
 bool HoldsNativeSingle(const std::string& Type)
 {
     const std::string T = StripTypeKeywords(Type);
@@ -1351,6 +1355,19 @@ bool HoldsNativeSingle(const std::string& Type)
     for (size_t At = T.find("float"); At != std::string::npos; At = T.find("float", At + 1))
         if (At > 0 && std::strchr("<, ", T[At - 1]) && At + 5 < T.size() && std::strchr(">, ", T[At + 5])) return true;
     return false;
+}
+
+/* `TArray<float>`, however spelled: the one native container of floats a mod reaches (S40). */
+bool IsSingleArray(const std::string& Type)
+{
+    std::string T = StripTypeKeywords(Type);
+    while (!T.empty() && (T.back() == '&' || T.back() == ' ')) T.pop_back();
+    T = StripTypeKeywords(T);
+    if (T.compare(0, 7, "TArray<") != 0 || T.back() != '>') return false;
+    std::string E = T.substr(7, T.size() - 8);
+    while (!E.empty() && E.front() == ' ') E.erase(E.begin());
+    while (!E.empty() && E.back() == ' ') E.pop_back();
+    return StripTypeKeywords(E) == "float";
 }
 
 /* "K, V" -> {"K", "V"} at top-level commas. */
@@ -2561,16 +2578,20 @@ private:
                                                                         // definitions: overloads share a name)
     std::vector<FPropertyDef>* CurLocals = nullptr;                     // the function being lowered's locals
     bool LowerArg(const Json& ArgNode, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
+    bool LowerArgBody(const Json& ArgNode, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
+    bool AllowSingleElems = false;      // the next LowerArg may give a native TArray<float> (bSingleElems; S40)
     bool LowerArgRaw(const Json& N, const std::string& OuterType, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
     bool ConvertArg(const std::string& ToType, FBlueprintClass& BP, FArgIR& Arg, std::string* Err);
     /* S40, UE5 only: where the Blueprint real (a double) meets a native 4-byte float. */
     bool IsSingleNative(const FRecord& R) const;
+    bool IsNativeSingleLvalue(const Json& Arg) const;
     bool NativeParmIsSingle(const FRecord& Owner, const std::string& Method, size_t Index);
     void ToSingle(FArgIR& A, FBlueprintClass& BP);
     void ToReal(FArgIR& A, FBlueprintClass& BP);
     bool SingleArg(const std::string& ParmType, const std::string& Fn, FBlueprintClass& BP, FArgIR& A, std::string* Err);
     void SingleStores(std::vector<FStmtIR>& Stmts, FBlueprintClass& BP);
     bool LowerField(const Json& MemberNode, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
+    bool SingleElems(const Json& MemberNode, FArgIR& Out, std::string* Err);
     bool LowerMakeStruct(const std::string& Type, const Json* List, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
     bool MakeTemp(const std::string& Type, FBlueprintClass& BP, std::string* Tmp, std::string* Err);
     bool LowerStructByMembers(const std::string& Type, const FStructInfo& SI, std::vector<FArgIR>& Values,
@@ -2602,7 +2623,8 @@ private:
     std::map<std::string, FStructView> StructViews;     // pointee -> its view
     bool LowerAddress(const Json& Lvalue, FBlueprintClass& BP, FArgIR& Out, std::string* Pointee, std::string* Err);
     bool ReadThrough(FArgIR Addr, const std::string& Pointee, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
-    bool RefThrough(FArgIR Addr, const std::string& Pointee, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
+    bool RefThrough(FArgIR Addr, const std::string& Pointee, FBlueprintClass& BP, FArgIR& Out, std::string* Err,
+                    bool bStore = false);
     bool ArrayThrough(FArgIR Addr, const std::string& Pointee, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
     bool ScaleIndex(const Json& IndexNode, const std::string& Pointee, FBlueprintClass& BP, FArgIR& Out, std::string* Err);
     bool HoistOperand(FArgIR& Operand, FBlueprintClass& BP, std::vector<FPropertyDef>& Locals,
@@ -3044,6 +3066,7 @@ private:
     std::set<std::string> SingleParms;                // UE5: its parameters a native parent makes 4-byte floats (S40)
     struct FSingleOut { FArgIR Var; std::string Tmp; };
     std::vector<FSingleOut> SingleOuts;               // UE5: the call being lowered's `float&` arguments and the 4-byte temps standing for them
+    void WrapSingleOuts(const std::vector<FSingleOut>& Mine, FBlueprintClass& BP, FCallIR& Out);
     bool bCurNet = false;                             // the function being lowered is an RPC
     bool bCurNoOpt = false;                           // ... is UE_NO_OPTIMIZE: no drops, no && / || fold
     const Json* CurBody = nullptr;                    // the body LowerBody is walking: scope of the locals it declares
@@ -5480,6 +5503,21 @@ bool FCompiler::IsSingleNative(const FRecord& R) const
     return IsUE5() && R.IsNative() && R.UePackage.compare(0, 8, "/Script/") == 0;
 }
 
+/* A place holding a native 4-byte float: a float member of a /Script/ class or struct (`Actor->CustomTimeDilation`), or
+   an element of a native TArray<float> (`Cpd.Data[I]`). A `float&` of the mod's, a double, cannot name it, so a call
+   that binds one gets a copy, stored back after it (LowerCopyBack, from LowerCallBody). */
+bool IsTArrayElement(const Json& N);
+bool FCompiler::IsNativeSingleLvalue(const Json& Arg) const
+{
+    const Json* Bare = PeelLvalue(&Arg);
+    if (!IsUE5() || !Bare || StripTypeKeywords(TypeOf(*Bare)) != "float") return false;
+    const Json* Member = IsTArrayElement(*Bare) ? PeelLvalue(Nth(*Bare, 1)) : Bare;
+    if (!Member || Kind(*Member) != "MemberExpr") return false;
+    const auto It = FieldOwner.find(Member->value("referencedMemberDecl", std::string()));
+    const FRecord* R = It == FieldOwner.end() ? nullptr : Find(It->second);
+    return R && IsSingleNative(*R);
+}
+
 /* Whether parameter Index of Owner's Method overrides a native one declared float (AActor::ReceiveTick's DeltaSeconds). */
 bool FCompiler::NativeParmIsSingle(const FRecord& Owner, const std::string& Method, size_t Index)
 {
@@ -5506,7 +5544,7 @@ void FCompiler::ToSingle(FArgIR& A, FBlueprintClass& BP)
 /* A value just read: a native float made the real. */
 void FCompiler::ToReal(FArgIR& A, FBlueprintClass& BP)
 {
-    const bool bSingle = ((A.K == FArgIR::Field || A.K == FArgIR::Member) && A.bSingle)
+    const bool bSingle = ((A.K == FArgIR::Field || A.K == FArgIR::Member || A.K == FArgIR::Index) && A.bSingle)
                       || (A.K == FArgIR::Call && A.Sub && A.Sub->bSingleResult)
                       || (A.K == FArgIR::Local && SingleParms.count(A.S));
     if (!bSingle) return;
@@ -5901,6 +5939,18 @@ bool FCompiler::LowerInlineVar(const Json& Var, FBlueprintClass& BP, FArgIR& Out
     return LowerArg(*Init, BP, Out, Err);
 }
 
+/* A native member that holds 4-byte floats (S40, UE5): a TArray<float> is marked for the element-wise uses that convert
+   each element (bSingleElems); a TSet or TMap of floats is refused. */
+bool FCompiler::SingleElems(const Json& MemberNode, FArgIR& Out, std::string* Err)
+{
+    const std::string T = StripTypeKeywords(TypeOf(MemberNode));
+    if (!HoldsNativeSingle(T)) return true;
+    if (IsSingleArray(T)) { Out.bSingleElems = true; return true; }
+    *Err = Name(MemberNode) + ": a native " + T + " on UE5 holds 4-byte floats, which the mod's float (a double) cannot stand "
+           "for; only a TArray<float> is converted, element by element (S40)";
+    return false;
+}
+
 bool FCompiler::LowerField(const Json& MemberNode, FBlueprintClass& BP, FArgIR& Out, std::string* Err)
 {
     /* A read of an inline class variable never gets here (LowerArgRaw), so a static here is written or not const. */
@@ -5922,8 +5972,7 @@ bool FCompiler::LowerField(const Json& MemberNode, FBlueprintClass& BP, FArgIR& 
         Out.Owner = BP.ScriptStruct(PackageOf(*R), ClassOf(*R));
         Out.LetOp = LetOpFor(TypeOf(MemberNode));
         Out.bSingle = IsSingleNative(*R) && StripTypeKeywords(TypeOf(MemberNode)) == "float";
-        if (IsSingleNative(*R) && HoldsNativeSingle(TypeOf(MemberNode)))
-        { *Err = Name(MemberNode) + ": a native " + StripTypeKeywords(TypeOf(MemberNode)) + " on UE5 holds 4-byte floats, which the mod's float (a double) cannot stand for (S40)"; return false; }
+        if (IsSingleNative(*R) && !SingleElems(MemberNode, Out, Err)) return false;
         Out.Base = std::make_shared<FArgIR>();
         /* `P->X` and `(*P).X`: StructMember offsets into the memory P points at. The base is only offset into,
            never copied, so the int64 view serves a struct of any size. */
@@ -5965,8 +6014,7 @@ bool FCompiler::LowerField(const Json& MemberNode, FBlueprintClass& BP, FArgIR& 
     Out.Owner = !R->IsNative() && R == Cur ? BP.ClassIndex() : BP.PropertyOwner(PackageOf(*R), ClassOf(*R));
     Out.LetOp = LetOpFor(TypeOf(MemberNode));
     Out.bSingle = IsSingleNative(*R) && StripTypeKeywords(TypeOf(MemberNode)) == "float";
-    if (IsSingleNative(*R) && HoldsNativeSingle(TypeOf(MemberNode)))
-    { *Err = Name(MemberNode) + ": a native " + StripTypeKeywords(TypeOf(MemberNode)) + " on UE5 holds 4-byte floats, which the mod's float (a double) cannot stand for (S40)"; return false; }
+    if (IsSingleNative(*R) && !SingleElems(MemberNode, Out, Err)) return false;
     const Json* Obj = Strip(ObjRaw);
     if (!Obj) { *Err = "property access with no object: " + Name(MemberNode); return false; }
     if (Kind(*Obj) == "CXXThisExpr") return true;
@@ -7060,11 +7108,14 @@ bool FCompiler::ReadThrough(FArgIR Addr, const std::string& Pointee, FBlueprintC
 }
 
 /* The memory at Addr as an lvalue: a __RefAt__, whose hoist types its view by the Pointee. */
-bool FCompiler::RefThrough(FArgIR Addr, const std::string& Pointee, FBlueprintClass& BP, FArgIR& Out, std::string* Err)
+bool FCompiler::RefThrough(FArgIR Addr, const std::string& Pointee, FBlueprintClass& BP, FArgIR& Out, std::string* Err,
+                           bool bStore)
 {
-    if (IsUE5() && StripTypeKeywords(Pointee) == "float")
-    { *Err = "TODO: a float written or bound through a pointer on UE5, where the mod's float is a double and the address "
-             "holds four bytes (S40); read it with *(float*)P, or write it as an int32 bit pattern"; return false; }
+    /* A store (bStore: `*(float*)P = V`) writes a 4-byte float through the float view, its value made single by the
+       caller. A reference bound to the memory would be a double's: a callee's `float&` is the mod's, eight bytes. */
+    if (IsUE5() && StripTypeKeywords(Pointee) == "float" && !bStore)
+    { *Err = "TODO: a float bound by reference through a pointer on UE5, where the mod's float is a double and the address "
+             "holds four bytes (S40); read it with *(float*)P and store it back with *(float*)P = V"; return false; }
     if (StripTypeKeywords(Pointee).compare(0, 7, "TArray<") == 0) return ArrayThrough(std::move(Addr), Pointee, BP, Out, Err);
     if (!IsWideScalar(StripTypeKeywords(Pointee)) && !ViewFor(Pointee))
     { *Err = "TODO: a whole " + Pointee + " through a pointer; P->Member reaches its members"; return false; }
@@ -7092,8 +7143,6 @@ bool FCompiler::ArrayThrough(FArgIR Addr, const std::string& Pointee, FBlueprint
     for (const auto& [Alias, Canon] : { std::pair{ "long long", "int64" }, std::pair{ "int", "int32" },
                                         std::pair{ "unsigned char", "uint8" } })
         if (Elem == Alias) Elem = Canon;
-    if (IsUE5() && Elem == "float")
-    { *Err = "TODO: a " + P + " through a pointer on UE5: its elements are four bytes, the mod's float a double (S40)"; return false; }
     const FReadViewSpec* V = ViewFor(Elem);
     /* Object pointers, FName and UClass* share the int64 view, whose elements are int64: no view holds them. */
     if (!V || StripTypeKeywords(V->ResultType) != Elem
@@ -7120,6 +7169,8 @@ bool FCompiler::ArrayThrough(FArgIR Addr, const std::string& Pointee, FBlueprint
     Out.LetOp = LetOpFor(P);
     Out.InnerType = P;
     Out.Base = std::make_shared<FArgIR>(std::move(Place));
+    /* UE5: the float view's elements are 4-byte floats, taken one at a time as a native TArray<float>'s are (S40). */
+    Out.bSingleElems = IsUE5() && Elem == "float";
     return true;
 }
 
@@ -7214,6 +7265,7 @@ bool FCompiler::LowerAddress(const Json& Lvalue, FBlueprintClass& BP, FArgIR& Ou
         const Json* Index = Nth(*N, 2);
         *Pointee = StripTypeKeywords(TypeOf(*N));
         FArgIR Array, Offset;
+        AllowSingleElems = Index != nullptr;    // only the array's Data pointer is read: a native TArray<float>'s too (S40)
         if (!Index || !LowerArg(*Nth(*N, 1), BP, Array, Err) || !ScaleIndex(*Index, *Pointee, BP, Offset, Err)) return false;
         if (!IsStored(Array)) { *Err = "the address of an element needs an array variable"; return false; }
         Array.InnerType = "class UObject *";    // a TArray's first 8 bytes are its Data pointer, read as __AddrOf__ reads one
@@ -7334,7 +7386,20 @@ static bool IsCastOrParen(const Json& N)
 
 /* The outer (pre-Strip) type is the slot the value lands in; a string-kind mismatch against the
    value's own type becomes a Kismet conversion, so `FName n = Str + Count` just works. */
+/* A native TArray<float> (bSingleElems) is taken only where its elements are converted one at a time: indexed, its methods
+   called, walked by a range-for. Those set AllowSingleElems for the one LowerArg of the array. Anything else would copy
+   it whole into a container of the mod's floats, doubles, at the native's 4-byte stride (S40, UE5). */
 bool FCompiler::LowerArg(const Json& ArgNode, FBlueprintClass& BP, FArgIR& Out, std::string* Err)
+{
+    const bool bAllowElems = std::exchange(AllowSingleElems, false);
+    if (!LowerArgBody(ArgNode, BP, Out, Err)) return false;
+    if (!Out.bSingleElems || bAllowElems) return true;
+    *Err = Out.S + ": a native TArray<float> on UE5 holds 4-byte floats, and the mod's float is a double, so it is not "
+           "copied, passed or assigned whole: index it, call its methods, or walk it with a range-for (S40)";
+    return false;
+}
+
+bool FCompiler::LowerArgBody(const Json& ArgNode, FBlueprintClass& BP, FArgIR& Out, std::string* Err)
 {
     const std::string OuterType = TypeOf(ArgNode);
     /* Format's pattern (include/Format.h): the literal it is built from, which clang has already checked. In Format's
@@ -7712,6 +7777,7 @@ bool FCompiler::LowerArgRaw(const Json& Node, const std::string& OuterType, FBlu
                 return LowerCopyBack(*N, { { First(*Callee), "" } }, Method, BP, *Out.Sub, Err);
             }
             FArgIR Target;
+            AllowSingleElems = true;
             if (!LowerArg(*Obj, BP, Target, Err)) return false;
             /* `Get().Num()`: a read of a computed container steps it from a local (HoistCallArgs). A write stays refused,
                since one through an inline helper's `TArray&` result would land in the copy. */
@@ -7735,6 +7801,12 @@ bool FCompiler::LowerArgRaw(const Json& Node, const std::string& OuterType, FBlu
             const auto HeldOf = Held && Kind(*Held) == "MemberExpr" ? FieldOwner.find(Held->value("referencedMemberDecl", std::string()))
                                                                      : FieldOwner.end();
             const FRecord* HeldBy = HeldOf != FieldOwner.end() ? Find(HeldOf->second) : nullptr;
+            /* UE5, a native TArray<float> (S40): each item goes into the thunk's 4-byte storage, so it is made a 4-byte
+               float; an out item (Get, Random) is a 4-byte temp copied back into the local (WrapSingleOuts); another
+               array (Append, Identical) must hold 4-byte floats too. */
+            std::vector<FSingleOut> OuterOuts;
+            OuterOuts.swap(SingleOuts);
+            const bool bOutItem = Method == "Get" || Method == "Random" || Method == "RandomFromStream";
             ForEach(*N, [&](const Json& A) {
                 if (bFirst) { bFirst = false; return; }
                 if (!bOk) return;
@@ -7744,7 +7816,22 @@ bool FCompiler::LowerArgRaw(const Json& Node, const std::string& OuterType, FBlu
                     FIndex Sig;
                     return ImportedFieldSignature(*HeldBy, Field, true, BP, &Sig) ? Sig : Null();
                 });
+                std::string ArgTy = TypeOf(A);
+                while (!ArgTy.empty() && (ArgTy.back() == '&' || ArgTy.back() == ' ')) ArgTy.pop_back();
+                ArgTy = StripTypeKeywords(ArgTy);
+                AllowSingleElems = Target.bSingleElems && IsContainerType(ArgTy);
                 bOk = LowerArg(A, BP, V, Err);
+                if (bOk && Target.bSingleElems && IsContainerType(ArgTy) && !V.bSingleElems)
+                {
+                    *Err = Target.S + "." + Method + ": a native TArray<float> on UE5 takes another native TArray<float> here; "
+                           "the mod's own float array holds doubles (S40)";
+                    bOk = false;
+                }
+                if (bOk && Target.bSingleElems && ArgTy == "float")
+                {
+                    if (bOutItem) bOk = SingleArg("float&", Target.S + "." + Method, BP, V, Err);
+                    else ToSingle(V, BP);
+                }
                 if (bOk) Out.Sub->Args.push_back(V);
                 LastType = TypeOf(A);
                 /* A container argument (Append's source, Union's sets) is stepped with no result buffer and read where
@@ -7754,6 +7841,10 @@ bool FCompiler::LowerArgRaw(const Json& Node, const std::string& OuterType, FBlu
                 while (!T.empty() && (T.back() == '&' || T.back() == ' ')) T.pop_back();
                 Out.Sub->RefParms.push_back(IsContainerType(T) ? StripTypeKeywords(T) : std::string());
             });
+            std::vector<FSingleOut> Mine;
+            Mine.swap(SingleOuts);
+            SingleOuts.swap(OuterOuts);
+            if (bOk && !Mine.empty()) { WrapSingleOuts(Mine, BP, *Out.Sub); return true; }
             if (bOk && Out.Sub->Args.size() == 3 && ((Prefix == "Map_" && Method == "Find") || (Prefix == "Array_" && Method == "Get")))
             {
                 while (!LastType.empty() && (LastType.back() == '&' || LastType.back() == ' ')) LastType.pop_back();
@@ -7930,9 +8021,11 @@ bool FCompiler::LowerArgRaw(const Json& Node, const std::string& OuterType, FBlu
             /* `Items[i]`: EX_ArrayGetByRef, an lvalue or rvalue of the element type. */
             Out.K = FArgIR::Index;
             Out.Base = std::make_shared<FArgIR>();
+            AllowSingleElems = true;
             if (!LowerArg(*Lhs, BP, *Out.Base, Err)) return false;
             if (!IsContainerVariable(*Out.Base))
             { *Err = "indexing needs an array variable, not a computed value"; return false; }
+            Out.bSingle = Out.Base->bSingleElems;      // UE5: a native TArray<float>'s element, read through ToReal (S40)
             Out.Sub = std::make_shared<FCallIR>();
             FArgIR Idx;
             if (!LowerArg(*Rhs, BP, Idx, Err)) return false;
@@ -9686,7 +9779,8 @@ bool FCompiler::LowerUpdateValue(const Json& N, FBlueprintClass& BP, FArgIR& Out
 }
 
 /* `Add5(M[1])`, `Add5(C ? X : Y)`: Blueprint has no reference to a map element (Map_Find copies it out) or to
-   whichever variable `C ? X : Y` picks. So the call is sugar for
+   whichever variable `C ? X : Y` picks; on UE5 a `float&` (a double) has none to a native 4-byte float
+   (IsNativeSingleLvalue). So the call is sugar for
        <what locates the place: key, condition, object, pinned>  T Copy = <the place>;  <the call on Copy>;  <the place> = Copy;
    the place fixed before the call, as a reference is bound. A copy is not a reference, though: code that reads the
    place while the call runs sees it unchanged, hence the warning.
@@ -9740,7 +9834,9 @@ bool FCompiler::LowerCopyBack(const Json& Call, const std::vector<std::pair<cons
         const std::string What = IsTMapElement(*PeelLvalue(&Seen)) ? "a map element"
                                : MapElementUnder(Seen) ? Kind(*PeelLvalue(&Seen)) == "MemberExpr" ? "a map element's member"
                                                                                                   : "an element of a map element's array"
-                               : bSel ? "`C ? X : Y`" : "that expression";
+                               : bSel ? "`C ? X : Y`"
+                               : IsNativeSingleLvalue(Seen) ? "a native 4-byte float (on UE5 the mod's float is a double)"
+                                                            : "that expression";
         char Line[512];
         snprintf(Line, sizeof(Line), "  warning: %s::%s: %s's reference parameter %s is bound to %s: Blueprint has no reference "
                  "to it, so %s gets a copy, stored back after the call\n", Cur ? Cur->CppName.c_str() : "", CurFnName.c_str(),
@@ -9942,6 +10038,14 @@ bool FCompiler::LowerCall(const Json& CallExprNode, FBlueprintClass& BP, FCallIR
     if (ResultType != "void")
     { *Err = "a native call with a float& parameter and a result: call it as a statement, or take the result separately"; return false; }
     if (!LowerReceiver(CallExprNode, BP, Out, Err)) return false;     // the call in the block runs on the object
+    WrapSingleOuts(Mine, BP, Out);
+    return true;
+}
+
+/* Out, a call each of whose Mine arguments is a 4-byte temp standing for a local, as the block
+   `{ T = (float)L; call(T); L = (double)T; }` (LowerCall; a native TArray<float>'s Get, LowerArgRaw). */
+void FCompiler::WrapSingleOuts(const std::vector<FSingleOut>& Mine, FBlueprintClass& BP, FCallIR& Out)
+{
     auto Body = std::make_shared<std::vector<FStmtIR>>();
     auto Set = [&](const FArgIR& Var, FArgIR Value) {
         FStmtIR& St = Body->emplace_back();
@@ -9979,7 +10083,6 @@ bool FCompiler::LowerCall(const Json& CallExprNode, FBlueprintClass& BP, FCallIR
     Out = FCallIR();
     Out.Intrinsic = "__Inline__";
     Out.Inline = Block;
-    return true;
 }
 
 bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCallIR& Out, std::string* Err)
@@ -10451,7 +10554,8 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
         CalledParms.clear();
     std::vector<std::pair<const Json*, std::string>> CopyBacks;
     for (size_t I = Receiver ? 1 : 0, At = 1; I < CalledParms.size(); ++I, ++At)
-        if (IsUnreferenceable(*CalledParms[I], Unalias(CallExprNode["inner"][At])))
+        if (const Json Arg = Unalias(CallExprNode["inner"][At]); IsUnreferenceable(*CalledParms[I], Arg)
+            || (IsMutableRef(TypeOf(*CalledParms[I])) && IsNativeSingleLvalue(Arg)))
             CopyBacks.emplace_back(&CallExprNode["inner"][At], Name(*CalledParms[I]));
     if (!CopyBacks.empty()) return LowerCopyBack(CallExprNode, CopyBacks, MethodName, BP, Out, Err);
 
@@ -11613,7 +11717,8 @@ void FCompiler::SingleStores(std::vector<FStmtIR>& Stmts, FBlueprintClass& BP)
 {
     ForEachStmt(Stmts, [&](std::vector<FStmtIR>& L, size_t I) {
         FStmtIR& St = L[I];
-        if (St.K == FStmtIR::Assign && St.Var.bSingle && (St.Var.K == FArgIR::Field || St.Var.K == FArgIR::Member))
+        if (St.K == FStmtIR::Assign && St.Var.bSingle
+            && (St.Var.K == FArgIR::Field || St.Var.K == FArgIR::Member || St.Var.K == FArgIR::Index))
             ToSingle(St.Value, BP);
     });
 }
@@ -12374,7 +12479,7 @@ bool FCompiler::LowerBody(const Json& Body, FBlueprintClass& BP, std::vector<FSt
                 FArgIR Addr;
                 std::string Pointee;
                 St.K = FStmtIR::Assign;
-                bOk = LowerAddress(*Lhs, BP, Addr, &Pointee, Err) && RefThrough(std::move(Addr), Pointee, BP, St.Var, Err);
+                bOk = LowerAddress(*Lhs, BP, Addr, &Pointee, Err) && RefThrough(std::move(Addr), Pointee, BP, St.Var, Err, true);
                 /* A 16-bit or double store takes an int32 or a float (SplitWideWrite), which no Kismet type narrows or
                    widens to: the conversion C++ makes to the pointee is the store itself. */
                 const Json* Value = Rhs;
@@ -12384,6 +12489,8 @@ bool FCompiler::LowerBody(const Json& Body, FBlueprintClass& BP, std::vector<FSt
                            && First(*Value) && StripTypeKeywords(TypeOf(*Value)) == StripTypeKeywords(Pointee))
                         Value = First(*Value);
                 bOk = bOk && LowerArg(*Value, BP, St.Value, Err);
+                /* UE5: `*(float*)P = V` stores four bytes through the float view, so V goes in as a 4-byte float (S40). */
+                if (bOk && IsUE5() && StripTypeKeywords(Pointee) == "float") ToSingle(St.Value, BP);
             }
             else if (const Json* Elem = LK == "MemberExpr" || bInArray ? MapElementUnder(Rooted) : nullptr)
             {
@@ -12412,6 +12519,9 @@ bool FCompiler::LowerBody(const Json& Body, FBlueprintClass& BP, std::vector<FSt
                 St.K = FStmtIR::Assign;
                 FSigValueScope SigScope(*this, Declarer ? Strip(Rhs) : nullptr, FieldSig);     // a delegate value's (above)
                 bOk = LowerField(*Lhs, BP, St.Var, Err) && LowerArg(*Rhs, BP, St.Value, Err);
+                if (bOk && St.Var.bSingleElems)
+                { *Err = St.Var.S + ": a native TArray<float> on UE5 is not assigned whole (its elements are 4-byte floats, the "
+                         "mod's a double); set its elements, or Clear() and Add() them (S40)"; bOk = false; return; }
                 if (bOk) { SetOn = RecordOfFieldAccess(*Lhs); SetField = St.Var.S; SetObject = St.Var.Base; WarnReadOnlyWrite(*Lhs); }
             }
             else if (LK == "DeclRefExpr" && NsVars.count((*Lhs)["referencedDecl"].value("id", std::string())))
@@ -12468,6 +12578,11 @@ bool FCompiler::LowerBody(const Json& Body, FBlueprintClass& BP, std::vector<FSt
                 /* `Items[i] = v`: the destination is an array element. */
                 St.K = FStmtIR::Assign;
                 if (!LowerArg(*Lhs, BP, St.Var, Err)) { bOk = false; return; }
+                /* A native TArray<float>'s element is read through Conv_FloatToDouble (ToReal); stored, it is the element
+                   itself, and the value goes in as a 4-byte float (SingleStores). */
+                if (St.Var.K == FArgIR::Call && St.Var.Sub && St.Var.Sub->Args.size() == 1
+                    && St.Var.Sub->Args[0].K == FArgIR::Index && St.Var.Sub->Args[0].bSingle)
+                { const FArgIR Element = St.Var.Sub->Args[0]; St.Var = Element; }
                 /* A nested container element is written whole: the wrapper has the container's layout. */
                 if (St.Var.K == FArgIR::Member && St.Var.S == "Value" && St.Var.Base && St.Var.Base->K == FArgIR::Index)
                 { const FArgIR Element = *St.Var.Base; St.Var = Element; }
@@ -17727,6 +17842,7 @@ bool FCompiler::LowerRangeFor(const Json& ForNode, FBlueprintClass& BP, std::vec
     }
 
     FArgIR Range;
+    AllowSingleElems = true;        // a native TArray<float> is walked in place, each element converted (S40)
     if (!LowerArg(*RangeExpr, BP, Range, Err)) return false;
     /* A container the range makes, an inline variable's braced list or an inline call's result: made once, before the
        loop, as C++ binds the range to one reference first, and the loop reads the local it was made in. */
@@ -17746,6 +17862,7 @@ bool FCompiler::LowerRangeFor(const Json& ForNode, FBlueprintClass& BP, std::vec
         Json Wrap = { {"kind", "CompoundStmt"}, {"inner", std::move(Pre)} };
         if (!LowerBody(Wrap, BP, Out, Locals, Err)) return false;
         RangeExpr = &Made;
+        AllowSingleElems = true;
         if (!LowerArg(*RangeExpr, BP, Range, Err)) return false;
     }
 
@@ -17989,6 +18106,7 @@ bool FCompiler::LowerRangeFor(const Json& ForNode, FBlueprintClass& BP, std::vec
         IterJson = RefToLocal(Copy, "TArray<" + Args[0] + ">");
     }
     FArgIR Iter;
+    AllowSingleElems = true;
     if (!LowerArg(IterJson, BP, Iter, Err)) return false;
 
     const std::string Idx = "__RangeIdx" + N + "__", Len = "__RangeLen" + N + "__";
