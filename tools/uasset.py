@@ -7,6 +7,7 @@
        uasset.py registry <AssetRegistry.bin>
        uasset.py walk <base> <export-index>
        uasset.py walk --ue5 <base> [function-name-substring...]
+       uasset.py ops <dir or base>... [--ops=70,71,72,11] [--jobs=N]
 
 Looks inside a package; <base> is its path without .uasset/.uexp, export indexes count from 0.
   summary   the FPackageFileSummary: version stamps, custom versions, package flags, table offsets; with --names,
@@ -22,7 +23,12 @@ Looks inside a package; <base> is its path without .uasset/.uexp, export indexes
   registry  every asset row of an AssetRegistry.bin, AssetGen's or a cooked game's, with its tags
   walk      a UFunction export's bytecode with the 4.27 grammar, each top-level expression with its disk and memory
             size, the totals compared to the header. --ue5: every script function of a UE 5.6 package (or those whose
-            name contains a substring) with the 5.6 operands, each expression at the memory offset jumps name"""
+            name contains a substring) with the 5.6 operands, each expression at the memory offset jumps name
+  ops       every script function of every package (.uasset and .umap) under the dirs, walked exactly (4.27 or 5.6
+            grammar by package): each expression whose opcode is in --ops (hex; default the tokens 4.27 lacks,
+            0C 11 37 41 70 71 72, and the deprecated 4A) as
+            package  Class:Function  token at mem M (disk +D), then every walk that failed or missed the header's
+            sizes. Finds a shipped target for a token (S40: AutoRTFM in RogueCore's content)"""
 import os
 import struct
 import sys
@@ -575,7 +581,7 @@ NAMES = {0:'LocalVariable',1:'InstanceVariable',2:'DefaultVariable',4:'Return',6
  0x34:'UnicodeStringConst',0x35:'Int64Const',0x36:'UInt64Const',0x38:'PrimitiveCast',0x39:'SetSet',0x3A:'EndSet',0x3B:'SetMap',
  0x3C:'EndMap',0x3D:'SetConst',0x3E:'EndSetConst',0x3F:'MapConst',0x40:'EndMapConst',0x42:'StructMemberContext',
  0x43:'LetMulticastDelegate',0x44:'LetDelegate',0x45:'LocalVirtualFunction',0x46:'LocalFinalFunction',0x48:'LocalOutVariable',
- 0x4B:'InstanceDelegate',0x4C:'PushExecutionFlow',0x4D:'PopExecutionFlow',0x4E:'ComputedJump',0x4F:'PopExecutionFlowIfNot',
+ 0x4A:'DeprecatedOp4A',0x4B:'InstanceDelegate',0x4C:'PushExecutionFlow',0x4D:'PopExecutionFlow',0x4E:'ComputedJump',0x4F:'PopExecutionFlowIfNot',
  0x50:'Breakpoint',0x51:'InterfaceContext',0x52:'ObjToInterfaceCast',0x53:'EndOfScript',0x54:'CrossInterfaceCast',
  0x55:'InterfaceToObjCast',0x5A:'WireTracepoint',0x5B:'SkipOffsetConst',0x5C:'AddMulticastDelegate',0x5D:'ClearMulticastDelegate',
  0x5E:'Tracepoint',0x5F:'LetObj',0x60:'LetWeakObjPtr',0x61:'BindDelegate',0x62:'RemoveMulticastDelegate',0x63:'CallMulticastDelegate',
@@ -628,7 +634,7 @@ class W:
         elif op == 6: info = 'to %d' % s.i32()
         elif op == 7: info = 'to %d' % s.i32(); s.expr()
         elif op == 9: s.u16(); s.u8(); s.expr()   # EX_Assert; 0x08 is unassigned in 4.27 (Script.h)
-        elif op in (0xB, 0x15, 0x16, 0x17, 0x25, 0x26, 0x27, 0x28, 0x2A, 0x2D, 0x30, 0x32, 0x3A, 0x3C, 0x3E, 0x40, 0x4D, 0x50, 0x53, 0x5A, 0x5E, 0x66): pass
+        elif op in (0xB, 0x15, 0x16, 0x17, 0x25, 0x26, 0x27, 0x28, 0x2A, 0x2D, 0x30, 0x32, 0x3A, 0x3C, 0x3E, 0x40, 0x4A, 0x4D, 0x50, 0x53, 0x5A, 0x5E, 0x66): pass
         elif op == 0xF: info = s.fieldpath(); s.expr(); s.expr()
         elif op in (0x14, 0x43, 0x44, 0x5F, 0x60): s.expr(); s.expr()
         elif op in (0x13, 0x2E, 0x52, 0x54, 0x55): info = s.ptr(); s.expr()
@@ -685,21 +691,37 @@ class W:
 
 
 NAMES5 = dict(NAMES)
-NAMES5.update({0x37: 'DoubleConst', 0x41: 'Vector3fConst', 0x0C: 'NothingInt32', 0x11: 'BitFieldConst'})
+NAMES5.update({0x37: 'DoubleConst', 0x41: 'Vector3fConst', 0x0C: 'NothingInt32', 0x11: 'BitFieldConst',
+               0x70: 'AutoRtfmTransact', 0x71: 'AutoRtfmStopTransact', 0x72: 'AutoRtfmAbortIfNot'})
+UE5_ONLY = (0x0C, 0x11, 0x37, 0x41, 0x70, 0x71, 0x72)     # the tokens 4.27's Script.h does not declare
+RARE = UE5_ONLY + (0x4A,)       # `ops`'s default: those, and EX_DeprecatedOp4A, which both versions declare deprecated
+                                # (no operand, 4.27 ScriptSerialization.h 255: W reads it, and W5 through W)
 
 
 class W5(W):
     """W with the 5.6 operands: LWC doubles in vector, rotator and transform consts, EX_DoubleConst 0x37,
-    EX_Vector3fConst 0x41, EX_NothingInt32 0x0C, EX_BitFieldConst 0x11."""
+    EX_Vector3fConst 0x41, EX_NothingInt32 0x0C, EX_BitFieldConst 0x11, and AutoRTFM's
+    EX_AutoRtfmTransact / StopTransact / AbortIfNot 0x70-0x72 (ScriptSerialization.h 648-665: a transaction id and the
+    code offset past it, then expressions up to the stop token, which holds the id and an EAutoRtfmStopTransactMode
+    byte; the abort token holds its bool condition)."""
     def f32(s): v = struct.unpack_from('<f', s.b, s.o)[0]; s.raw(4); return v
     def f64(s): v = struct.unpack_from('<d', s.b, s.o)[0]; s.raw(8); return v
+    def i8(s): v = struct.unpack_from('<b', s.b, s.o)[0]; s.raw(1); return v
     def expr(s):
         start_o, start_m = s.o, s.mem
         op = s.b[s.o]
-        if op not in (0x37, 0x41, 0x0C, 0x11, 0x1E, 0x22, 0x23, 0x2B):
+        if op not in UE5_ONLY + (0x1E, 0x22, 0x23, 0x2B):
             return W.expr(s)
         s.u8(); info = ''
-        if op == 0x37: info = '%g' % s.f64()
+        if op in (0x70, 0x71, 0x72):                    # nested: the depth and log order as W.expr keeps them
+            s.depth += 1
+            if op == 0x70:
+                info = 'id %d skip %d' % (s.i32(), s.i32())
+                while s.expr() != 0x71: pass
+            elif op == 0x71: info = 'id %d mode %d' % (s.i32(), s.i8())
+            else: s.expr()
+            s.depth -= 1
+        elif op == 0x37: info = '%g' % s.f64()
         elif op == 0x1E: info = '%g' % s.f32()
         elif op == 0x41: info = '(%g, %g, %g)' % (s.f32(), s.f32(), s.f32())
         elif op == 0x0C: info = str(s.i32())
@@ -765,8 +787,100 @@ def walk5(args):
         print()
 
 
+# ---- ops: which shipped scripts hold given tokens
+
+def ops_package(job):
+    """One package's script functions walked exactly (invariants.Package reads the UStruct body, so the script's start
+    and both header sizes are known, not guessed): (hits, walked, failures). A hit is (class, function, op, memory
+    offset, disk offset); a failure is (function, why): an op the grammar lacks, or a walk that ends off the header's
+    sizes. Read first for b'Function' in the header's name table, so the 40k textures and meshes cost one read each."""
+    base, wanted = job
+    try:
+        import uasset_io
+        with open(uasset_io.header(base), 'rb') as f:
+            if b'Function\0' not in f.read(): return base, [], 0, []
+        import invariants
+        pkg = invariants.Package(base)
+    except Exception as x:                              # noqa: BLE001 - a sweep reports and goes on
+        return base, [], 0, [('<package>', '%s: %s' % (type(x).__name__, x))]
+    hits, walked, failures = [], 0, []
+    for i, e in enumerate(pkg.exports):
+        if pkg.class_of(i + 1) not in pkg.FUNCTION_CLASSES: continue
+        owner = pkg.obj(e['outer'])
+        where = (owner['name'] if owner else '', e['name'])
+        try:
+            top = pkg.script(i)
+            st = pkg.struct(i)
+        except Exception as x:                          # noqa: BLE001
+            failures.append((where, '%s: %s' % (type(x).__name__, x))); continue
+        if not st or not st.script_disk: continue
+        walked += 1
+        if (st.walked_mem, st.walked_end - st.script_at) != (st.script_mem, st.script_disk):
+            failures.append((where, 'walks to mem %d disk %d, header says %d / %d' % (
+                st.walked_mem, st.walked_end - st.script_at, st.script_mem, st.script_disk)))
+        hits += [where + (n.op, n.mem, n.disk - st.script_at) for t in top for n in t.walk() if n.op in wanted]
+    return base, hits, walked, failures
+
+
+def ops_cmd(args):
+    """Every script function under the given dirs or bases, maps included, walked with its package's grammar; prints
+    each expression whose opcode is in --ops (default RARE), then the failed walks. --jobs=N runs N processes.
+    The scan exists to prove a token absent, so input it cannot read stops it with the usage line rather than end in
+    a clean-looking '0 hit(s)': an option other than --ops=/--jobs= (`--jobs 8` too), a root that is neither a dir
+    nor a package base, and roots holding no package."""
+    import invariants
+    usage = "usage: uasset.py ops <dir or base>... [--ops=70,71,72,11] [--jobs=N]"
+    opt, roots = {}, []
+    for a in args:
+        if a.startswith('--'):
+            k, eq, v = a.partition('=')
+            if k not in ('--ops', '--jobs') or not eq or not v:
+                sys.exit('ops: %r is not --ops=<hex,...> or --jobs=<N>\n%s' % (a, usage))
+            opt[k] = v
+        elif os.path.isdir(a) or any(os.path.isfile(a + x) for x in ('.uasset', '.umap')):
+            roots.append(a)
+        else:
+            sys.exit('ops: %r is neither a dir nor a package base (a path without .uasset/.umap)\n%s' % (a, usage))
+    if not roots:
+        sys.exit(usage)
+    try:
+        wanted = {int(x, 16) for x in opt['--ops'].split(',')} if '--ops' in opt else set(RARE)
+        jobs = int(opt.get('--jobs', min(8, os.cpu_count() or 1)))
+    except ValueError as x:
+        sys.exit('ops: %s\n%s' % (x, usage))
+    bases = invariants.packages(roots, maps=True)
+    if not bases:
+        sys.exit('ops: no .uasset or .umap package under %s\n%s' % (', '.join(roots), usage))
+    work = [(b, wanted) for b in bases]
+    if jobs > 1:
+        import multiprocessing
+        pool = multiprocessing.Pool(jobs)
+        results = pool.imap_unordered(ops_package, work, chunksize=64)
+    else:
+        pool, results = None, map(ops_package, work)
+    def rel(base):                                      # a package's path under the root it was found in
+        root = next((r for r in roots if os.path.isdir(r) and os.path.abspath(base).startswith(os.path.abspath(r))), None)
+        return os.path.relpath(base, root).replace(os.sep, '/') if root else base
+    total_hits, functions, failed, counts = 0, 0, [], {}
+    for base, hits, walked, failures in results:
+        functions += walked
+        failed += [(base, f, why) for f, why in failures]
+        for cls, fn, op, mem, disk in sorted(hits, key=lambda h: (h[0], h[1], h[3])):
+            print('%s  %s:%s  %s at mem %d (disk +%d)' % (rel(base), cls, fn, NAMES5.get(op, '%02x' % op),
+                                                           mem, disk))
+            counts[op] = counts.get(op, 0) + 1
+            total_hits += 1
+    if pool: pool.close()
+    for base, f, why in sorted(failed):
+        print('FAILED %s  %s  %s' % (rel(base), f if isinstance(f, str) else '%s:%s' % f, why))
+    print('%d package(s), %d script function(s) walked, %d failed; %d hit(s)%s' % (
+        len(bases), functions, len(failed), total_hits,
+        ''.join(' %s=%d' % (NAMES5.get(o, '%02x' % o), n) for o, n in sorted(counts.items()))))
+    print('looked for: %s' % ', '.join(NAMES5.get(o, '%02x' % o) for o in sorted(wanted)))
+
+
 COMMANDS = {'summary': summary, 'exports': exports, 'struct': struct_cmd, 'tags': tags_cmd, 'deps': deps,
-            'registry': registry, 'walk': walk}
+            'registry': registry, 'walk': walk, 'ops': ops_cmd}
 
 
 def main(argv=None):

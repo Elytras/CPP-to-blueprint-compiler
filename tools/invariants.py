@@ -70,8 +70,10 @@ class Walk(W):
 
 
 class Walk5(Walk, W5):
-    """Walk over uasset.W5's 5.6 operands (doubles, EX_Vector3fConst, EX_BitFieldConst): a node of those has no
-    operands or kids listed, and no rule reads one."""
+    """Walk over uasset.W5's 5.6 operands (doubles, EX_Vector3fConst, EX_BitFieldConst, AutoRTFM). A constant of
+    those has no operands or kids listed. An EX_AutoRtfmTransact node holds its body as kids, up to and including the
+    EX_AutoRtfmStopTransact, and its id and code offset as int operands (the stop token its id); that offset is a
+    CodeSkipSizeType jump target, which a rule on jump targets must count. No rule reads these nodes yet."""
 
 
 class Struct:
@@ -598,11 +600,14 @@ def check(pkg, only=None):
     return out
 
 
-def packages(roots, sample=1):
+def packages(roots, sample=1, maps=False):
+    """The package bases (paths without the extension) under each root dir, or the root itself when it is a base.
+    maps=True takes the .umap packages too (`uasset.py ops`); the rule sweeps read .uasset ones only."""
+    exts = ('.uasset', '.umap') if maps else ('.uasset',)
     bases = []
     for root in roots:
-        if os.path.isfile(root + '.uasset'): bases.append(root); continue
-        bases += sorted(p[:-len('.uasset')] for p in glob.glob(os.path.join(root, '**', '*.uasset'), recursive=True))
+        if any(os.path.isfile(root + x) for x in exts): bases.append(root); continue
+        bases += sorted(p[:-len(x)] for x in exts for p in glob.glob(os.path.join(root, '**', '*' + x), recursive=True))
     return bases[::sample]
 
 

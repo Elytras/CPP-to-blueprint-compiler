@@ -1,6 +1,6 @@
 """invariants.Package reads UE 5.6 packages: the tagged tag grammar (FPropertyTypeName trees), the unversioned property
 header RogueCore's own packages carry, and 5.6's script operands. The last test runs over RC's extracted content
-(`pak.py extract ... .uasset .uexp`; RC_CONTENT names the .../RogueCore/Content folder) and is skipped without it."""
+(`pak.py extract ... .uasset .uexp .umap`; RC_CONTENT names the .../RogueCore/Content folder) and is skipped without it."""
 import glob
 import os
 import struct
@@ -66,6 +66,38 @@ class Tag5Tests(unittest.TestCase):
         self.assertEqual((list(tags), tags.end), ([], 2))
 
 
+class AutoRtfmTests(unittest.TestCase):
+    """uasset.W5 decodes 5.6's AutoRTFM tokens (ScriptSerialization.h 648-665) and EX_BitFieldConst exactly, on disk and in
+    memory. No shipped RogueCore script holds AutoRTFM (`uasset.py ops`, DESIGN.md S40), so the bytes are hand-made."""
+    def test_transaction_walks_to_its_stop_token(self):
+        nm = ['None', 'bFlag']
+        prop = struct.pack('<i', 1) + n(nm, 'bFlag') + struct.pack('<i', 0)       # an FFieldPath: one segment, no owner
+        b = (b'\x70' + struct.pack('<iI', 7, 99)                                  # EX_AutoRtfmTransact id 7, code offset
+             + b'\x72\x27'                                                        # EX_AutoRtfmAbortIfNot EX_True
+             + b'\x11' + prop + b'\x01'                                           # EX_BitFieldConst bFlag = 1
+             + b'\x71' + struct.pack('<ib', 7, 1)                                 # EX_AutoRtfmStopTransact id 7, AbortingExit
+             + b'\x04\x0b\x53')                                                   # EX_Return EX_Nothing, EX_EndOfScript
+        pkg = fake(b, nm)
+        pkg.dumps_imports, pkg.dumps_exports = [], []
+        w = invariants.Walk5(b, 0, pkg)
+        while w.o < len(b): w.expr()
+        top = w.stack[0].kids
+        self.assertEqual([t.op for t in top], [0x70, 0x04, 0x53])
+        self.assertEqual([k.op for k in top[0].kids], [0x72, 0x11, 0x71])
+        self.assertEqual([k.size for k in top[0].kids], [2, 1 + 8 + 1, 1 + 4 + 1])  # an FProperty* is 8 bytes in memory
+        self.assertEqual((top[0].size, w.mem), (9 + 2 + 10 + 6, 9 + 2 + 10 + 6 + 3))
+        self.assertEqual(w.o, len(b))
+
+    def test_deprecated_op4a_walks_in_both_grammars(self):
+        # EX_DeprecatedOp4A is declared by 4.27 and 5.6 alike, with no operand: W reads it, so `ops` over DRG is exact
+        import uasset
+        b = b'\x4a\x04\x0b\x53'                                         # DeprecatedOp4A, Return Nothing, EndOfScript
+        for grammar in (uasset.W, uasset.W5):
+            w = grammar(b, 0, ['None'], [], [])
+            while w.o < len(b): w.expr()
+            self.assertEqual(([e[4].strip() for e in sorted(w.log)][:1], w.o, w.mem), (['DeprecatedOp4A'], 4, 4))
+
+
 class RunscriptMathTests(unittest.TestCase):
     def test_runscript_evaluates_ue5_double_math(self):
         import runscript
@@ -108,6 +140,33 @@ class RcPackagesTests(unittest.TestCase):
         self.assertIn('unversioned properties', out.getvalue())
         self.assertIn('SuperStruct', out.getvalue())
         self.assertIn('consumed', out.getvalue())
+
+    def test_ops_walks_every_ai_script_exactly(self):
+        # `uasset.py ops` over the AI folder: every script reaches both header sizes, none holds a rare UE5 token
+        import contextlib, io, uasset
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            uasset.main(['ops', RC + '/AI', '--ops=0c,11,4a,70,71,72', '--jobs=1'])
+        self.assertRegex(out.getvalue().splitlines()[-2], r'[1-9]\d* script function\(s\) walked, 0 failed; 0 hit\(s\)$')
+
+    @unittest.skipUnless(os.path.isfile(RC + '/Maps/UILevels/LVL_Loading_Tentacle.umap'), 'RC maps not extracted')
+    def test_ops_reads_map_packages(self):
+        # a level blueprint lives in a .umap: `ops` finds it under a dir and by its base, and walks its script
+        import contextlib, io, uasset
+        for root in (RC + '/Maps/UILevels', RC + '/Maps/UILevels/LVL_Loading_Tentacle'):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                uasset.main(['ops', root, '--ops=11', '--jobs=1'])
+            self.assertIn('LVL_Loading_Tentacle_C:Start Player  BitFieldConst at mem 56 (disk +60)', out.getvalue())
+            self.assertRegex(out.getvalue().splitlines()[-2], r' 0 failed; [1-9]\d* hit\(s\) BitFieldConst=\d+$')
+
+    def test_ops_refuses_what_it_cannot_scan(self):
+        # `ops` proves a token absent, so a misread option or root stops it instead of printing '0 hit(s)'
+        import contextlib, io, uasset
+        for args in ([RC + '/AI', '--jobs', '8'], [RC + '/AI', '--op=70'], [RC + '/NoSuchDir'], ['--ops=70']):
+            with self.assertRaises(SystemExit) as stop, contextlib.redirect_stdout(io.StringIO()):
+                uasset.main(['ops'] + args)
+            self.assertIn('usage: uasset.py ops', str(stop.exception))
 
 
 if __name__ == '__main__':
