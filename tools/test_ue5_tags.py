@@ -194,10 +194,13 @@ class FloatRefOnObjectTests(unittest.TestCase):
 class ActorExportTests(unittest.TestCase):
     """BpMods/RC/ActorRc: each export kind an actor mod writes, on 5.6. The actor class, its CDO and SimpleConstructionScript
     with an SCS_Node per component, a component template per node (SceneComponent, StaticMeshComponent, PointLightComponent
-    and a mod's own SceneComponent class), a UserDefinedStruct with defaults and a UserDefinedEnum with a display label."""
+    and a mod's own SceneComponent class), a UserDefinedStruct with defaults and a UserDefinedEnum with a display label,
+    and ActorRcChild's override of an inherited component. Compiled into a Content folder, as bpbuild lays a mod out, so
+    the rules follow an import of the mod's own class into its package."""
     RULES = ['table_bounds', 'names_split', 'import_chains', 'import_unique', 'export_rows', 'export_outer_within',
              'export_name_unique', 'payload_exact', 'cdo_body_exact', 'edl_preload_arcs', 'package_flags',
-             'typing_opcodes_known', 'struct_body_exact']
+             'typing_opcodes_known', 'struct_body_exact', 'tag_type_names_struct', 'scs_ich_records',
+             'cooked_instancing_flags']
 
     @classmethod
     def setUpClass(cls):
@@ -205,22 +208,25 @@ class ActorExportTests(unittest.TestCase):
         src = os.path.join(cls.out, 'src', 'ActorRc.cpp')
         os.makedirs(os.path.dirname(src))
         shutil.copy(os.path.join(REPO, 'BpMods', 'RC', 'ActorRc.cpp'), src)
-        run = subprocess.run([EXE, 'compile', src, API, os.path.join(cls.out, 'out')], capture_output=True, text=True)
+        out = os.path.join(cls.out, 'RogueCore', 'Content', '_ElytrasMods', 'ActorRc')
+        run = subprocess.run([EXE, 'compile', src, API, out], capture_output=True, text=True)
         assert run.returncode == 0, run.stdout + run.stderr
+        cls.log = run.stdout
         cls.bases = {os.path.basename(b)[:-len('.uasset')]: b[:-len('.uasset')]
-                     for b in glob.glob(os.path.join(cls.out, 'out', '**', '*.uasset'), recursive=True)}
+                     for b in glob.glob(os.path.join(out, '*.uasset'))}
         cls.pkgs = {name: invariants.Package(base) for name, base in cls.bases.items()}
         cls.actor = cls.pkgs['ActorRc']
 
     def test_every_package_holds_the_structural_rules(self):
-        self.assertEqual(sorted(self.pkgs), ['ActorRc', 'ActorRcCounter', 'EActorRcMode', 'FActorRcRow'])
+        self.assertEqual(sorted(self.pkgs), ['ActorRc', 'ActorRcChild', 'ActorRcCounter', 'EActorRcMode', 'FActorRcRow'])
         for name, pkg in self.pkgs.items():
             self.assertEqual(invariants.check(pkg, self.RULES), [], name)
 
-    def tail(self, name):
+    def tail(self, name, pkg=None):
         """The int32 words after an export's tag list, to its end."""
-        k = self.actor.find(name)
-        b, end = self.actor.blob(k), self.actor.tags(k).end
+        pkg = pkg or self.actor
+        k = pkg.find(name)
+        b, end = pkg.blob(k), pkg.tags(k).end
         self.assertEqual((len(b) - end) % 4, 0, name)
         return list(struct.unpack_from('<%di' % ((len(b) - end) // 4), b, end))
 
@@ -231,7 +237,24 @@ class ActorExportTests(unittest.TestCase):
         self.assertEqual(self.tail('Root_GEN_VARIABLE'), [0, 0, 0])
         self.assertEqual(self.tail('Mesh_GEN_VARIABLE'), [0, 0, 0])
         self.assertEqual(self.tail('Lamp_GEN_VARIABLE'), [0, 0])
-        self.assertEqual(self.tail('Counter_GEN_VARIABLE'), [0, 0])
+
+    def test_a_template_whose_archetype_sets_bounds_once_has_the_bool(self):
+        # the flag is the object's value after its tags load, so one its archetype holds counts: Counter's archetype is
+        # ActorRcCounter's default object, ActorRcChild's Root override is archetyped on ActorRc's Root template
+        self.assertNotIn('bComputeBoundsOnceForGame', [t['name'] for t in self.actor.tags(self.actor.find('Counter_GEN_VARIABLE'))])
+        self.assertEqual(self.tail('Counter_GEN_VARIABLE'), [0, 0, 0])
+        child = self.pkgs['ActorRcChild']
+        self.assertEqual([t['name'] for t in child.tags(child.find('Root_GEN_VARIABLE'))], ['bVisible'])
+        self.assertEqual(self.tail('Root_GEN_VARIABLE', child), [0, 0, 0])
+        self.assertNotIn('warning', self.log)
+
+    def test_payload_exact_follows_the_archetype_for_bounds_once(self):
+        # four bytes short on either template is the loader's Serial size mismatch, though neither tags the flag itself
+        for pkg_name, name, msg in (('ActorRc', 'Counter_GEN_VARIABLE', 'a ActorRcCounter_C (native SceneComponent) reads to 50 of 46 bytes'),
+                                    ('ActorRcChild', 'Root_GEN_VARIABLE', 'a SceneComponent (native SceneComponent) reads to 46 of 42 bytes')):
+            pkg = invariants.Package(self.bases[pkg_name])
+            pkg.exports[pkg.find(name)]['size'] -= 4
+            self.assertEqual(invariants.check(pkg, ['payload_exact']), [('payload_exact', name, msg)])
 
     def test_payload_exact_sees_a_missing_bounds_bool(self):
         # the rule reads the same tail: Root four bytes short is the loader's Serial size mismatch
@@ -240,6 +263,28 @@ class ActorExportTests(unittest.TestCase):
         pkg.exports[k]['size'] -= 4
         self.assertEqual(invariants.check(pkg, ['payload_exact']),
                          [('payload_exact', 'Root_GEN_VARIABLE', 'a SceneComponent (native SceneComponent) reads to 46 of 42 bytes')])
+
+    def test_an_override_record_array_has_no_inner_tag_on_5_6(self):
+        # 5.6 reads an array of structs' elements right after the count and matches the struct by the type tree
+        # (PropertyArray.cpp 660, 1415): a 4.27 inner tag there, or a tree without the struct, loses every override
+        child = self.pkgs['ActorRcChild']
+        k = next(i for i in range(len(child.exports)) if child.class_of(i + 1) == 'InheritableComponentHandler')
+        records = child.tag(k, 'Records')
+        self.assertEqual((records['inner'], records['struct']), ('StructProperty', 'ComponentOverrideRecord'))
+        self.assertEqual(struct.unpack_from('<i', records['value'])[0], 1)
+        first = child.tags(k, records['at'] + 4)
+        self.assertEqual([t['name'] for t in first], ['ComponentClass', 'ComponentTemplate', 'ComponentKey'])
+        self.assertEqual(first.end, records['at'] + records['size'])
+        key = {t['name']: t for t in child.tags(k, first[2]['at'])}
+        self.assertEqual(child.names[struct.unpack_from('<i', key['SCSVariableName']['value'])[0]], 'Root')
+
+    def test_tag_type_names_struct_sees_a_struct_array_without_its_struct(self):
+        child = invariants.Package(self.bases['ActorRcChild'])
+        k = next(i for i in range(len(child.exports)) if child.class_of(i + 1) == 'InheritableComponentHandler')
+        del child.tag(k, 'Records')['struct']                    # the tree AssetGen wrote before: ArrayProperty(StructProperty)
+        self.assertEqual(invariants.check(child, ['tag_type_names_struct']),
+                         [('tag_type_names_struct', child.exports[k]['name'],
+                           'tag Records: an ArrayProperty of StructProperty whose type tree names no struct')])
 
     def test_template_and_cdo_native_floats_are_float_properties(self):
         lamp = {t['name']: t for t in self.actor.tags(self.actor.find('Lamp_GEN_VARIABLE'))}
@@ -274,6 +319,40 @@ class ActorExportTests(unittest.TestCase):
                                  ('EActorRcMode::EActorRcMode_MAX', 3)])
         self.assertEqual(at + 4 + 16 * count + 1, len(b))        # then the CppForm byte, and nothing more
         self.assertIn('DisplayNameMap', [t['name'] for t in enum.tags(0)])
+
+
+@unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
+class Ue5ComponentGapTests(unittest.TestCase):
+    """What AssetGen cannot know of a 5.6 component template: a game class's bComputeBoundsOnceForGame (warned, and a
+    UE_DEFAULTS line stating it closes the gap), and a native Serialize not yet read for 5.6 (refused)."""
+    HEAD = ['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
+            # Constraints.h first: MovieSceneTracks.h, which RogueCore.h reaches, uses its struct without including it
+            '#include "UeApi/Constraints.h"', '#include "UeApi/RogueCore.h"', 'UE_MOD_PACKAGE("/Game/_ElytrasMods/GapRc");']
+
+    def compile(self, body):
+        out = tempfile.mkdtemp()
+        src = os.path.join(out, 'src', 'GapRc.cpp')
+        os.makedirs(os.path.dirname(src))
+        with open(src, 'w') as f: f.write(chr(10).join(self.HEAD + body) + chr(10))
+        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        return run, os.path.join(out, 'out')
+
+    def test_a_game_scene_component_warns_unless_stated(self):
+        run, _ = self.compile(['class GapRc : public AActor {', 'public:',
+                               '  URotatingSceneComponent *Spin = CreateDefaultSubobject<URotatingSceneComponent>("Spin");', '};'])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('GapRc::Spin: URotatingSceneComponent holds a bComputeBoundsOnceForGame that no header says', run.stdout)
+        run, out = self.compile(['class GapRc : public AActor {', 'public:',
+                                 '  URotatingSceneComponent *Spin = CreateDefaultSubobject<URotatingSceneComponent>("Spin");',
+                                 '  GapRc() { Spin->bComputeBoundsOnceForGame = false; }', '};'])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn('no header says', run.stdout)
+
+    def test_an_instanced_static_mesh_template_is_refused(self):
+        run, _ = self.compile(['class GapRc : public AActor {', 'public:',
+                               '  UInstancedStaticMeshComponent *Ism = CreateDefaultSubobject<UInstancedStaticMeshComponent>("Ism");', '};'])
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("InstancedStaticMeshComponent's native Serialize has not been read for UE 5.6", run.stdout + run.stderr)
 
 
 if __name__ == '__main__':
