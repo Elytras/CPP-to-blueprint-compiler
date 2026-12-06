@@ -376,10 +376,11 @@ class ActorExportTests(unittest.TestCase):
 
     def test_a_component_template_ends_in_its_ue5_native_tail(self):
         # the lazy-object GUID bool, then UActorComponent's UCSModifiedProperties count (5.6); a static mesh adds LODData's
-        # count, and a scene component whose bComputeBoundsOnceForGame is set the bIsCooked bool
+        # count, bSerializeAsCookedData (true) and a null MeshPaintTexture, as every RC StaticMeshComponent template ends;
+        # a scene component whose bComputeBoundsOnceForGame is set the bIsCooked bool
         self.assertEqual(self.tail('DefaultSceneRoot_GEN_VARIABLE'), [0, 0])
         self.assertEqual(self.tail('Root_GEN_VARIABLE'), [0, 0, 0])
-        self.assertEqual(self.tail('Mesh_GEN_VARIABLE'), [0, 0, 0])
+        self.assertEqual(self.tail('Mesh_GEN_VARIABLE'), [0, 0, 0, 1, 0])
         self.assertEqual(self.tail('Lamp_GEN_VARIABLE'), [0, 0])
 
     def test_a_template_whose_archetype_sets_bounds_once_has_the_bool(self):
@@ -399,6 +400,17 @@ class ActorExportTests(unittest.TestCase):
             pkg = invariants.Package(self.bases[pkg_name])
             pkg.exports[pkg.find(name)]['size'] -= 4
             self.assertEqual(invariants.check(pkg, ['payload_exact']), [('payload_exact', name, msg)])
+
+    def test_payload_exact_sees_a_static_mesh_without_its_mesh_paint_texture(self):
+        # 5.6 reads bSerializeAsCookedData and MeshPaintTexture after LODData: Mesh 8 bytes short was RC's Serial size
+        # mismatch, Got 176 Expected 168 (rcq queue 301)
+        pkg = invariants.Package(self.bases['ActorRc'])
+        k = pkg.find('Mesh_GEN_VARIABLE')
+        size = pkg.exports[k]['size']
+        pkg.exports[k]['size'] -= 8
+        self.assertEqual(invariants.check(pkg, ['payload_exact']),
+                         [('payload_exact', 'Mesh_GEN_VARIABLE',
+                           'a StaticMeshComponent (native StaticMeshComponent) reads to %d of %d bytes' % (size, size - 8))])
 
     def test_payload_exact_sees_a_missing_bounds_bool(self):
         # the rule reads the same tail: Root four bytes short is the loader's Serial size mismatch

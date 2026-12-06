@@ -8836,8 +8836,12 @@ std::pair<const FRecord*, std::string> FCompiler::PureMethod(const FRecord& R) c
      (FUE5SpecialProjectStreamObjectVersion SerializeSceneComponentStaticBounds, SceneComponent.cpp 3922). The value it
      tests is the object's own after its tags load, so one its archetype holds counts too: bBoundsOnce, which BoundsOnce
      works out, and the bool is then false.
-   - StaticMeshComponent: LODData's count, as on 4.27 (re-read for 5.6 on S40's ActorRc, as were PrimitiveComponent and
-     the light components, which read nothing of their own).
+   - StaticMeshComponent: LODData's count, as on 4.27, then (FFortniteMainBranchObjectVersion MeshPaintTextureUsesEditorOnly,
+     StaticMeshComponent.cpp 438-469) a bool bSerializeAsCookedData, true in a cooked package, and after a true one the
+     MeshPaintTexture object, null: an int32 0. Every one of RogueCore's 4,614 StaticMeshComponent templates in the
+     Constructions folder ends in exactly the GUID bool and the counts, then 1, 0. Without them ActorRc's Mesh was 8
+     bytes short and the package failed to load (Serial size mismatch, Got 176 Expected 168; rcq queue 301). Primitive-
+     Component and the light components read nothing of their own.
    The rest of the list above was read for 4.27 only, and at least UInstancedStaticMeshComponent reads otherwise on 5.6
    (bHasSkipSerializationPropertiesData, then the instance data manager's render data, InstancedStaticMesh.cpp
    3330-3365): on a UE5 target each of them is refused (false, Err) until it is read against 5.6 and an RC sample. */
@@ -8863,7 +8867,7 @@ bool FCompiler::NativeTail(const FRecord* Component, bool bBoundsOnce, std::vect
         }
         if (A->UeName == "ActorComponent" && A->UePackage == "/Script/Engine") { if (IsUE5()) I32({ 0 }); }
         else if (A->UeName == "SceneComponent" && A->UePackage == "/Script/Engine") { if (IsUE5() && bBoundsOnce) I32({ 0 }); }
-        else if (A->UeName == "StaticMeshComponent") I32({ 0 });
+        else if (A->UeName == "StaticMeshComponent") { I32({ 0 }); if (IsUE5()) I32({ 1, 0 }); }
         else if (A->UeName == "InstancedStaticMeshComponent") I32({ 1, 64, 0, 4, 0, 0, 0 });
         else if (A->UeName == "HierarchicalInstancedStaticMeshComponent") I32({ 64, 0 });
         else if (A->UeName == "SkyAtmosphereComponent") Tail.resize(Tail.size() + 16);

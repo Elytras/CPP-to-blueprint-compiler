@@ -553,7 +553,7 @@ def main():
     for base in bases:
         pkg = invariants.load(base)
         if not pkg.unversioned_props:
-            counts['tagged packages'] += 1
+            counts['tagged packages', ''] += 1
             continue
         for i, e in enumerate(pkg.exports):
             kind = pkg.class_of(i + 1)
@@ -580,10 +580,10 @@ def main():
                 for x in v: print('  %r' % x)
         if stats: invariants._LOADED.clear(); dec._schemas.clear()
     if stats:
-        for what in sorted(set(w for w, _ in counts)):
+        for what in sorted(set(w for w, _ in counts) - {'tagged packages'}):
             ok, bad = counts[what, 'decoded'], counts[what, 'undecodable']
             print('%s: %d decoded, %d undecodable' % (what, ok, bad))
-        print('tagged packages: %d' % counts['tagged packages'])
+        print('tagged packages: %d' % counts['tagged packages', ''])
         for w, n in why.most_common(25): print('  %5d  %s' % (n, w))
 
 

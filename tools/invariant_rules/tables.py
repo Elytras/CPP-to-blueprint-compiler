@@ -835,7 +835,8 @@ def payload_exact(pkg):
     (ActorComponent.cpp Serialize, FFortniteReleaseBranchCustomObjectVersion 4): each of RogueCore's component templates
     with all-default properties ends in exactly the GUID bool and that count. A USceneComponent whose
     bComputeBoundsOnceForGame is true then reads a bool, and Bounds after a true one: its own tag says, else its
-    archetype's (_bounds_once). Telling a component apart takes UeApi's
+    archetype's (_bounds_once). A UStaticMeshComponent reads, after its LODData count, a bool and, after a true one, an
+    object index (MeshPaintTexture). Telling a component apart takes UeApi's
     class chain (--ueapi); without it a 5.x export is skipped."""
     from invariant_rules import class_tail
     t = raw_tables(pkg)
@@ -857,6 +858,11 @@ def payload_exact(pkg):
             if '/Script/Engine.SceneComponent' in chain and _bounds_once(pkg, k):
                 cooked = struct.unpack_from('<i', b, end)[0] if end + 4 <= len(b) else 0
                 end += 4 + (56 if cooked else 0)
+            # UStaticMeshComponent then reads, after LODData, bSerializeAsCookedData (true when cooked) and after a true
+            # one the MeshPaintTexture object index (StaticMeshComponent.cpp 438-469): RC's templates all end 1, 0.
+            if '/Script/Engine.StaticMeshComponent' in chain:
+                cooked = struct.unpack_from('<i', b, end + 4)[0] if end + 8 <= len(b) else 1   # a cook writes true
+                end += 4 + (4 if cooked else 0)
         if native == 'UserDefinedEnum':
             cnt = struct.unpack_from('<i', b, end)[0]
             end += 4 + 16 * cnt + 1
