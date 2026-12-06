@@ -1897,6 +1897,13 @@ reads that argument by address. runscript stops a loop past a million steps as a
 after 100,000 statements. In runvm an unknown opcode still stops the run, but a call with no native returns nothing
 and the run goes on, so look in `vm.log` for calls you did not answer.
 
+Both read a UE 5.6 package (a RogueCore mod built with `ue: 5.6`) as they read a 4.27 one: the real is a Python float
+held as a double, a vector a dict of `X`, `Y`, `Z`, and the vector math, `BreakColor` and the soft-path string the RC
+mods call are answered for a 5.6 package only. `runscript.class_defaults(base)` reads what the class default object
+holds off its tags (numbers, names, strings, enums and structs; on 5.6 also arrays of any of those, sets, maps and
+soft paths; on 4.27 arrays of numbers, names and strings only), which is what `invoke
+Default__<Class>_C` sees in game: pass it as `self_vars`, or as `VM(base, **runscript.class_defaults(base))`.
+
 An offline run has no engine: no real objects, no spawning, no ticking, no world, no garbage collection and no
 replication, and its memory is fake. What it models of the engine was written in by hand, from reading the engine. A
 function that passes offline can still misbehave in game, most of all when it depends on engine state.
