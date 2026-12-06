@@ -240,6 +240,7 @@ class VM:
             if o == 0x20: return s.objects.get(n.val, n.val)
             if o in (0x1D, 0x1E, 0x1F, 0x34, 0x24, 0x2C, 0x35, 0x21, 0x5B, 0x37): return n.val
             if o in (0x22, 0x23, 0x2B, 0x41): return copy.deepcopy(n.val)      # 5.6's LWC struct consts (runscript.P5)
+            if o == 0x11: return n.val[1]                                      # EX_BitFieldConst: the uint8 bitfield value (runscript.P5)
             if o == 0x38 and n.val == 'DoubleToFloat': return runscript._single(ev(n.kids[0]))
             if o == 0x38 and n.val == 'FloatToDouble': return ev(n.kids[0])
             if o == 0x67: return ev(n.kids[0])                              # SoftObjectConst: its path

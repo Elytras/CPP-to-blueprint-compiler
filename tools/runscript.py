@@ -1082,6 +1082,7 @@ def run(base, function, self_vars=None, **parms):
         if o == 1: return self_vars.get(n.val, 0)
         if o in (0x1D, 0x1E, 0x24, 0x2C, 0x35, 0x21): return n.val
         if o == 0x37: return n.val                                   # P5's: a double; the LWC struct consts a dict
+        if o == 0x11: return n.val[1]                                 # EX_BitFieldConst: the uint8 value of a native bitfield bool
         if o in (0x22, 0x23, 0x2B, 0x41): return copy.deepcopy(n.val)
         if o == 0x42 and n.kids[0].op == 0x6B and scratch_view(n.kids[0].kids[0]) and view_of(n.val):
             k = n.kids[0]                                            # a TArray at the address the view's element is at

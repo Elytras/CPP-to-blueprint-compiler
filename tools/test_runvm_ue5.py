@@ -67,6 +67,12 @@ class ParserTests(unittest.TestCase):
         n, mem = self.walk(b'\x0c' + struct.pack('<i', 7))
         self.assertEqual((n.val, mem), (7, 5))
 
+    def test_bitfield_const_is_a_fieldpath_and_a_byte(self):
+        # EX_BitFieldConst 0x11: an FFieldPath (count, segments, owner) then the uint8 value. P5 keeps (property, value).
+        code = b'\x11' + struct.pack('<i', 1) + struct.pack('<ii', 0, 0) + struct.pack('<i', 0) + bytes([1])
+        n, mem = self.walk(code)
+        self.assertEqual((n.op, n.val, mem), (0x11, ('None', 1), 10))
+
 
 class TagTests(unittest.TestCase):
     """_tag_value5 on hand-made tag values; no package needed."""
