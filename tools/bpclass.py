@@ -197,12 +197,23 @@ def folder_mods(folder):
     return sorted({m for f in os.listdir(folder) if f.endswith(".cpp") for m in mods_of(os.path.join(folder, f))})
 
 
-def own_files(c):
-    """The class's X.h / X.cpp. A class that shares a file with others can't be moved or deleted file-wise."""
+def own_files(c, alone=True):
+    """The class's X.h / X.cpp. A class that shares a file with others can't be moved or deleted file-wise; rename
+    passes alone=False, since it rewrites every include of X.h and the other classes keep working under the new name.
+    The class's own subclasses (a mod's `class InitCave : public X {};`) don't count: they can't outlive X."""
     folder, stem = os.path.dirname(c.file), os.path.splitext(os.path.basename(c.file))[0]
     if stem != c.name:
         raise ValueError("%s is declared in %s among other code; give it its own %s.h first" % (c.name, rel(c.file), c.name))
-    return [p for p in (os.path.join(folder, c.name + e) for e in (".h", ".cpp")) if os.path.exists(p)]
+    paths = [p for p in (os.path.join(folder, c.name + e) for e in (".h", ".cpp")) if os.path.exists(p)]
+    for path in paths if alone else ():   # its own-named file can still declare other classes, which would go with it
+        text = read(path)[0]
+        ms = list(CLASS.finditer(text))
+        others = [m.group(1) for i, m in enumerate(ms) if c.name not in (m.group(1), m.group(2))
+                  and not ENGINE_DECL.search(text, m.end(), ms[i + 1].start() if i + 1 < len(ms) else len(text))]
+        if others:
+            raise ValueError("%s shares %s with %s; give it its own %s.h first"
+                             % (c.name, rel(path), ", ".join(others), c.name))
+    return paths
 
 
 def check_new_name(name, found):
@@ -241,7 +252,7 @@ def create(folder, name, base, found, api):
 def rename(c, new, found):
     """Every whole-word use in BpMods, Name_C included (the UE_CLASS name), then the files and mods.yaml."""
     check_new_name(new, found)
-    files = own_files(c) if os.path.splitext(os.path.basename(c.file))[0] == c.name else []
+    files = own_files(c, alone=False) if os.path.splitext(os.path.basename(c.file))[0] == c.name else []
     word = re.compile(r'\b%s(_C)?\b' % re.escape(c.name))
     changed = 0
     for path in all_sources():
