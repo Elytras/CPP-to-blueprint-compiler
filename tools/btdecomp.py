@@ -24,6 +24,7 @@ from collections import Counter, OrderedDict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import invariants
+import asgslot  # the machine-wide AssetGen queue
 import bpdecomp_body as B
 from bpdecomp_model import Api
 
@@ -518,7 +519,7 @@ def roundtrip(args):
         folder = base[len(content):].rsplit('/', 1)[0]
         out = os.path.join(d, 'FSD', 'Content', *folder.strip('/').split('/'))
         os.makedirs(out, exist_ok=True)
-        p = subprocess.run([exe, 'compile', src, ueapi, out], capture_output=True, text=True, encoding='utf-8', errors='replace')
+        p = asgslot.run([exe, 'compile', src, ueapi, out], capture_output=True, text=True, encoding='utf-8', errors='replace')
         if p.returncode != 0:
             return base, ['compile failed: ' + (p.stdout + p.stderr).strip().splitlines()[-1]], missed, Counter()
         diffs, ok = differences(base, os.path.join(out, name))

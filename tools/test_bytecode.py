@@ -20,6 +20,7 @@ import atexit, copy, glob, hashlib, itertools, json, os, posixpath, re, shutil, 
 os.environ['PYTHONIOENCODING'] = 'utf-8'   # the dump tools print non-ASCII names; read back as UTF-8, not the code page
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runscript
+import asgslot  # the machine-wide AssetGen queue
 from runscript import run, i32
 from runvm import VM, Obj, latent_call
 import dumpexp
@@ -85,17 +86,19 @@ def run_compile(cmd, cwd=None):
     machine, each with WORKERS compiles at once, ran it out of memory. A compile claims its memory over its first
     second or two, so the ones started in the last 2 s count as not claimed yet: one more starts while free memory
     covers RESERVE_MB plus COMPILE_MB for each of them and for itself."""
-    with _START_LOCK:
-        while True:
-            now = time.monotonic()
-            _STARTS[:] = [t for t in _STARTS if now - t < 2]
-            free = free_mb()
-            if free is None or free >= RESERVE_MB + COMPILE_MB * (len(_STARTS) + 1):
-                break
-            time.sleep(0.25)
-        _STARTS.append(now)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', cwd=cwd)
-    out, err = proc.communicate()
+    with asgslot.slot():
+        with _START_LOCK:
+            while True:
+                now = time.monotonic()
+                _STARTS[:] = [t for t in _STARTS if now - t < 2]
+                free = free_mb()
+                if free is None or free >= RESERVE_MB + COMPILE_MB * (len(_STARTS) + 1):
+                    break
+                time.sleep(0.25)
+            _STARTS.append(now)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', cwd=cwd,
+                                    creationflags=asgslot.BELOW_NORMAL if os.name == 'nt' else 0)
+        out, err = proc.communicate()
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
@@ -603,7 +606,7 @@ def build():
     # The reader behind S38 refuses any layout the game's own 52,645 cooked packages do not share, and writes each one
     # back byte for byte: so every package here must come back unchanged, name order and hashes included. Each tag's
     # value is read into the model and encoded again, which must give the same bytes.
-    proc = subprocess.run([ASSETGEN, 'roundtrip', ROOT], capture_output=True, encoding='utf-8')
+    proc = asgslot.run([ASSETGEN, 'roundtrip', ROOT], capture_output=True, encoding='utf-8')
     assert proc.returncode == 0, proc.stdout + proc.stderr
     # The encoder's gaps that are closed: a UInt16 / UInt32 value, an unbound delegate, a RichCurveKey (27 native bytes).
     for gap in ('UInt16Property value', 'UInt32Property value', 'DelegateProperty value', 'RichCurveKey written natively'):
@@ -620,7 +623,7 @@ def astcheck():
     and the compile's parser share, so an edit to that list fails here too until the copy gets the same edit on purpose.
     One at a time: each holds about 1 GB."""
     for src in ('FlowTest.cpp', 'SubsystemTest.cpp', os.path.join('ast', 'Edge.cpp')):
-        proc = subprocess.run([ASSETGEN, 'astcheck', os.path.join(TESTS, src), UEAPI], capture_output=True, encoding='utf-8')
+        proc = asgslot.run([ASSETGEN, 'astcheck', os.path.join(TESTS, src), UEAPI], capture_output=True, encoding='utf-8')
         assert proc.returncode == 0 and proc.stdout.startswith('same ('), '%s:\n%s%s' % (src, proc.stdout, proc.stderr)
     print('ok  the AST dump filter changes nothing: same bytes however the dump is cut, and the same tree (assetgen astcheck)')
 
@@ -842,7 +845,7 @@ def registry_layout():
     with tempfile.TemporaryDirectory() as tmp:
         merged = os.path.join(tmp, 'AssetRegistry.bin')
         for twice in range(2):
-            proc = subprocess.run([ASSETGEN, 'registry', merged, registry_of('AssetTest'), registry_of('IfaceTest')],
+            proc = asgslot.run([ASSETGEN, 'registry', merged, registry_of('AssetTest'), registry_of('IfaceTest')],
                                   capture_output=True, encoding='utf-8')
             assert proc.returncode == 0 and registry_rows(merged) == a | b, (proc.stdout, registry_rows(merged))
     print('ok  every registry is FSD/AssetRegistry.bin; `assetgen registry` merges them, once per package')
@@ -871,7 +874,7 @@ def registry_non_ascii():
                    'names.class-gr-e-public-aactor')
             assert rows(os.path.join(tmp, 'AssetRegistry.bin')) == want, rows(os.path.join(tmp, 'AssetRegistry.bin'))
         merged = os.path.join(tmp, 'Merged.bin')
-        proc = subprocess.run([ASSETGEN, 'registry', merged, os.path.join(tmp, 'AssetRegistry.bin'), registry_of('AssetTest')],
+        proc = asgslot.run([ASSETGEN, 'registry', merged, os.path.join(tmp, 'AssetRegistry.bin'), registry_of('AssetTest')],
                               capture_output=True, encoding='utf-8')
         assert proc.returncode == 0 and set(want) <= set(rows(merged)), (proc.stdout, rows(merged))
         # Its tags too: ModuleName is not ASCII, so a UTF-16 store string, and the merge reads the store back.
@@ -6433,7 +6436,7 @@ def patch_members(comp_game):
                 me = {'Ticks': 2, 'Level': 4}
                 run(b, 'Ping', self_vars=me)                        # the stub: does nothing
                 assert me == {'Ticks': 2, 'Level': 4}, me
-            proc = subprocess.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
+            proc = asgslot.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
             assert proc.returncode == 0 and 'classes whose payload reads exactly (ReadClassLayout)' in proc.stdout \
                 and ' 0 differ' in proc.stdout, proc.stdout
             keeps_invariants(b)
@@ -6740,7 +6743,7 @@ def edits():
             assert all(x['name'] == 'ReceiveBeginPlay' or new and x['name'] == 'CompTest_C' or blob(la, x) == blob(lb, y)
                        or 'ReceiveTick' in new and x['name'] == 'Default__CompTest_C' and tick_only(i)
                        for i, (x, y) in enumerate(zip(la[5], lb[5]))), 'another export changed'
-            proc = subprocess.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
+            proc = asgslot.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
             assert proc.returncode == 0, proc.stdout
             n = 2 + len(new)
             assert 'functions whose payload reads exactly (ReadFunctionLayout): %d of %d' % (n, n) in proc.stdout, proc.stdout
@@ -6768,7 +6771,7 @@ def edits():
         proves('replacing-a-game.ene-spider-grunt-normal-c')
         assert flags('ClientPing') & 0x01000040 == 0x01000040 and flags('ClientPing__Vanilla') & 0x01000040 == 0, \
             (hex(flags('ClientPing')), hex(flags('ClientPing__Vanilla')))       # FUNC_Net | FUNC_NetClient
-        proc = subprocess.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
+        proc = asgslot.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
         assert proc.returncode == 0 and 'classes whose payload reads exactly (ReadClassLayout): 1 of 1' in proc.stdout, proc.stdout
     print('ok  EditTest: a UE_PATCH method replaces the Blueprint\'s function of that name, Parent:: reaching the game\'s body '
           '(an RPC\'s as a plain function), or is added to it (a helper, an override); a stale declaration and other '
@@ -6866,7 +6869,7 @@ def path_edits():
                 return keep
             assert other(a) == other(b), 'another tag changed'
             assert all(i == cdo or blob(la, x) == blob(lb, y) for i, (x, y) in enumerate(zip(la[5], lb[5]))), 'another export changed'
-            proc = subprocess.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
+            proc = asgslot.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
             assert proc.returncode == 0, proc.stdout
     print('ok  EditTest: a UE_DEFAULTS path assigns part of a value - a native struct\'s member, a tagged one\'s, an '
           'element - keeping the rest of it; a native member with no value, and an index past the end, are refused')
@@ -6895,7 +6898,7 @@ def path_edits():
         assert len(before) == len(after) and changed == [
             ('VeteranClasses [0] ArrayProperty size=8 inner=ObjectProperty', (struct.pack('<ii', 1, exploder)).hex()),
             ('IdealSpawnSize [0] IntProperty size=4', '9')], changed
-        proc = subprocess.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
+        proc = asgslot.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
         assert proc.returncode == 0, proc.stdout
     print('ok  EditTest: UE_ASSET_EDITS assigns a data asset\'s members and parts of them by path, an element\'s new '
           'object imported')
@@ -6930,7 +6933,7 @@ def game_edits():
         os.makedirs(out)
         proc = assetgen_compile([src, UEAPI, out, '--game', GAME])
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        proc = subprocess.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
+        proc = asgslot.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
         assert proc.returncode == 0, proc.stdout
         game = lambda p: os.path.join(GAME, *p.split('/'))
         edited = lambda p: os.path.join(tmp, 'FSD', 'Content', *p.split('/'))
@@ -7032,7 +7035,7 @@ def game_edits():
         proves('editing-a-game.ue-asset-edits-ed-spider')
         assert len(ra) == 4 and rb[:1] + rb[2:] == ra[:1] + ra[2:] and rb[1][0] == ra[1][0] \
             and rb[1][1] == 'Rarity [0] FloatProperty size=4: 2.0' and ra[1][1] != rb[1][1], (ra, rb)
-        proc = subprocess.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
+        proc = asgslot.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
         assert proc.returncode == 0, proc.stdout
     print('ok  S38 on the game: ED_Spider_Grunt, the grunt Blueprint\'s defaults, three kinds of its components, and one '
           'function replaced around the game\'s body, kept; paths into four of its values; the rest the cook\'s bytes')
@@ -16481,7 +16484,7 @@ def patch_waits():
         # An added override that waits is still an override: its stub links to the event it overrides.
         assert p.path(p.struct(p.find('ReceiveTick')).super) == '/Script/Engine.Actor:ReceiveTick', p.struct(p.find('ReceiveTick')).super
         keeps_invariants(b)
-        proc = subprocess.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
+        proc = asgslot.run([ASSETGEN, 'roundtrip', tmp], capture_output=True, encoding='utf-8')
         assert proc.returncode == 0 and ' 0 differ' in proc.stdout, proc.stdout
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

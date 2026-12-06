@@ -18,6 +18,7 @@ REPO = os.path.dirname(AG)
 sys.path.insert(0, HERE)
 import bpdecomp
 import invariants
+import asgslot  # the machine-wide AssetGen queue
 
 
 def layout(work, ueapi):
@@ -51,7 +52,7 @@ def compile_mod(work, mod, root, assetgen):
     out = os.path.join(work, 'out', mod, 'FSD', 'Content', *root.split('/')[2:])
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
-    proc = subprocess.run([assetgen, 'compile', os.path.join(work, 'BpMods', mod, mod + '.cpp'), os.path.join(work, 'BpMods', 'UeApi'), out],
+    proc = asgslot.run([assetgen, 'compile', os.path.join(work, 'BpMods', mod, mod + '.cpp'), os.path.join(work, 'BpMods', 'UeApi'), out],
                           capture_output=True, text=True, encoding='utf-8', errors='replace')
     return proc, out
 

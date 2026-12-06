@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 import invariants
+import asgslot  # the machine-wide AssetGen queue
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, '..', '..'))
@@ -26,7 +27,7 @@ class TagTreeTests(unittest.TestCase):
         src = os.path.join(cls.out, 'src', 'TagsRc.cpp')
         os.makedirs(os.path.dirname(src))
         shutil.copy(os.path.join(REPO, 'BpMods', 'RC', 'TagsRc.cpp'), src)
-        run = subprocess.run([EXE, 'compile', src, API, os.path.join(cls.out, 'out')],
+        run = asgslot.run([EXE, 'compile', src, API, os.path.join(cls.out, 'out')],
                              capture_output=True, text=True)
         assert run.returncode == 0, run.stdout + run.stderr
         base = glob.glob(os.path.join(cls.out, 'out', '**', 'TagsRc.uasset'), recursive=True)[0][:-len('.uasset')]
@@ -89,7 +90,7 @@ class FloatRefTests(unittest.TestCase):
         src = os.path.join(out, 'src', 'FloatRefRc.cpp')
         os.makedirs(os.path.dirname(src))
         shutil.copy(os.path.join(REPO, 'BpMods', 'RC', 'FloatRefRc.cpp'), src)
-        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'FloatRefRc.uasset'), recursive=True)[0][:-7])
         fn = pkg.find('Sum')
@@ -114,7 +115,7 @@ class FloatViewTests(unittest.TestCase):
         shutil.copytree(os.path.join(REPO, 'AssetGen', 'include'), os.path.join(out, 'include'))
         src = os.path.join(out, 'src', 'FloatViewRc.cpp')
         open(src, 'w').write(self.SOURCE)
-        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'FloatViewRc.uasset'), recursive=True)[0][:-7])
         fn = pkg.find('ReadAt')
@@ -136,7 +137,7 @@ class ZeroStructTests(unittest.TestCase):
         os.makedirs(os.path.join(out, 'src'))
         src = os.path.join(out, 'src', 'ZeroColorRc.cpp')
         open(src, 'w').write(self.SOURCE)
-        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'ZeroColorRc.uasset'), recursive=True)[0][:-7])
         ops = [m.op for n in pkg.script(pkg.find('Reset')) for m in n.walk()]
@@ -158,7 +159,7 @@ class ModStructOffsetTests(unittest.TestCase):
         os.makedirs(os.path.join(out, 'src'))
         src = os.path.join(out, 'src', 'MineRc.cpp')
         open(src, 'w').write(self.SOURCE)
-        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'MineRc.uasset'), recursive=True)[0][:-7])
         fn = pkg.find('AddrOfB')
@@ -182,7 +183,7 @@ class FloatRefOnObjectTests(unittest.TestCase):
         os.makedirs(os.path.join(out, 'src'))
         src = os.path.join(out, 'src', 'StickRc.cpp')
         open(src, 'w').write(self.SOURCE)
-        run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'StickRc.uasset'), recursive=True)[0][:-7])
         calls = [on for n in pkg.script(pkg.find('Read')) for m, on in n.on_self() for op in m.ops

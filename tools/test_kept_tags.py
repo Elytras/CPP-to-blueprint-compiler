@@ -16,6 +16,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bpbuild  # noqa: E402
+import asgslot  # the machine-wide AssetGen queue
 import dumpar  # noqa: E402
 from uasset_io import summary, tables  # noqa: E402
 
@@ -48,7 +49,7 @@ print("ok  kept materials: MaterialDomain and Parent read off the cooked package
 with tempfile.TemporaryDirectory() as tmp:
     tsv, out = os.path.join(tmp, "rows.tsv"), os.path.join(tmp, "AssetRegistry.bin")
     open(tsv, "w", newline="\n").write("/Game/X/M_X\tM_X\tMaterial\tMaterialDomain=MD_UI\n/Game/X/M_Y\tM_Y\tMaterial\n")
-    proc = subprocess.run([ASSETGEN, "registry-rows", out, tsv], capture_output=True, encoding="utf-8")
+    proc = asgslot.run([ASSETGEN, "registry-rows", out, tsv], capture_output=True, encoding="utf-8")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     rows = {r["asset_name"]: [tuple(t) for t in r["tags"]] for r in dumpar.read(out)[2]}
     assert rows == {"M_X": [("MaterialDomain", "MD_UI")], "M_Y": []}, rows

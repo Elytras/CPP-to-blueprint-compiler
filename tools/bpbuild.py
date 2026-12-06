@@ -17,6 +17,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from uasset_io import load as load_package
 from pakkit import UNREALPAK, drive_path, mount as pak_mount  # noqa: F401  re-exported: other tools read UNREALPAK from here
+import asgslot  # the machine-wide AssetGen queue
 import pakkit
 import mintcache
 from mintcache import MINT_CACHE, MODIO_URL   # MINT's download cache: what a mod.io `game_content` names
@@ -307,7 +308,7 @@ def embed_deps(dep_stages, stage_fsd, assetgen):
             os.makedirs(os.path.dirname(to), exist_ok=True)
             shutil.copy2(f, to)
         registry = os.path.join(fsd, "AssetRegistry.bin")
-        if os.path.exists(registry) and subprocess.run(
+        if os.path.exists(registry) and asgslot.run(
                 [assetgen, "registry", os.path.join(stage_fsd, "AssetRegistry.bin"), registry]).returncode != 0:
             return False
     return True
@@ -489,7 +490,7 @@ def register_shipped(stage_fsd, shipped, assetgen):
                                       ["%s=%s" % t for t in material_tags(names, imps, cls)]))
     tsv = os.path.join(os.path.dirname(stage_fsd), "registry-rows.tsv")   # beside the FSD tree: not packed
     io.open(tsv, "w", encoding="utf-8", newline="\n").write("".join(r + "\n" for r in rows))
-    return subprocess.run([assetgen, "registry-rows", os.path.join(stage_fsd, "AssetRegistry.bin"), tsv]).returncode == 0
+    return asgslot.run([assetgen, "registry-rows", os.path.join(stage_fsd, "AssetRegistry.bin"), tsv]).returncode == 0
 
 
 def staged_assets(stage_content):
@@ -544,7 +545,7 @@ def read_files(reads_file, game_dir):
 
 def run_compile(cmd):
     """One assetgen compile, on a pool thread. Its output is captured, for the caller to print in build order."""
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    proc = asgslot.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     return proc.returncode == 0, proc.stdout
 
 
