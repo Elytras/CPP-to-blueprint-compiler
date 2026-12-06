@@ -190,5 +190,91 @@ class FloatRefOnObjectTests(unittest.TestCase):
         self.assertEqual(calls, [False])                    # one call, inside an EX_Context of PC
 
 
+@unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
+class ActorExportTests(unittest.TestCase):
+    """BpMods/RC/ActorRc: each export kind an actor mod writes, on 5.6. The actor class, its CDO and SimpleConstructionScript
+    with an SCS_Node per component, a component template per node (SceneComponent, StaticMeshComponent, PointLightComponent
+    and a mod's own SceneComponent class), a UserDefinedStruct with defaults and a UserDefinedEnum with a display label."""
+    RULES = ['table_bounds', 'names_split', 'import_chains', 'import_unique', 'export_rows', 'export_outer_within',
+             'export_name_unique', 'payload_exact', 'cdo_body_exact', 'edl_preload_arcs', 'package_flags',
+             'typing_opcodes_known', 'struct_body_exact']
+
+    @classmethod
+    def setUpClass(cls):
+        cls.out = tempfile.mkdtemp()
+        src = os.path.join(cls.out, 'src', 'ActorRc.cpp')
+        os.makedirs(os.path.dirname(src))
+        shutil.copy(os.path.join(REPO, 'BpMods', 'RC', 'ActorRc.cpp'), src)
+        run = subprocess.run([EXE, 'compile', src, API, os.path.join(cls.out, 'out')], capture_output=True, text=True)
+        assert run.returncode == 0, run.stdout + run.stderr
+        cls.bases = {os.path.basename(b)[:-len('.uasset')]: b[:-len('.uasset')]
+                     for b in glob.glob(os.path.join(cls.out, 'out', '**', '*.uasset'), recursive=True)}
+        cls.pkgs = {name: invariants.Package(base) for name, base in cls.bases.items()}
+        cls.actor = cls.pkgs['ActorRc']
+
+    def test_every_package_holds_the_structural_rules(self):
+        self.assertEqual(sorted(self.pkgs), ['ActorRc', 'ActorRcCounter', 'EActorRcMode', 'FActorRcRow'])
+        for name, pkg in self.pkgs.items():
+            self.assertEqual(invariants.check(pkg, self.RULES), [], name)
+
+    def tail(self, name):
+        """The int32 words after an export's tag list, to its end."""
+        k = self.actor.find(name)
+        b, end = self.actor.blob(k), self.actor.tags(k).end
+        self.assertEqual((len(b) - end) % 4, 0, name)
+        return list(struct.unpack_from('<%di' % ((len(b) - end) // 4), b, end))
+
+    def test_a_component_template_ends_in_its_ue5_native_tail(self):
+        # the lazy-object GUID bool, then UActorComponent's UCSModifiedProperties count (5.6); a static mesh adds LODData's
+        # count, and a scene component whose bComputeBoundsOnceForGame is set the bIsCooked bool
+        self.assertEqual(self.tail('DefaultSceneRoot_GEN_VARIABLE'), [0, 0])
+        self.assertEqual(self.tail('Root_GEN_VARIABLE'), [0, 0, 0])
+        self.assertEqual(self.tail('Mesh_GEN_VARIABLE'), [0, 0, 0])
+        self.assertEqual(self.tail('Lamp_GEN_VARIABLE'), [0, 0])
+        self.assertEqual(self.tail('Counter_GEN_VARIABLE'), [0, 0])
+
+    def test_payload_exact_sees_a_missing_bounds_bool(self):
+        # the rule reads the same tail: Root four bytes short is the loader's Serial size mismatch
+        pkg = invariants.Package(self.bases['ActorRc'])
+        k = pkg.find('Root_GEN_VARIABLE')
+        pkg.exports[k]['size'] -= 4
+        self.assertEqual(invariants.check(pkg, ['payload_exact']),
+                         [('payload_exact', 'Root_GEN_VARIABLE', 'a SceneComponent (native SceneComponent) reads to 46 of 42 bytes')])
+
+    def test_template_and_cdo_native_floats_are_float_properties(self):
+        lamp = {t['name']: t for t in self.actor.tags(self.actor.find('Lamp_GEN_VARIABLE'))}
+        self.assertEqual((lamp['Intensity']['type'], struct.unpack('<f', lamp['Intensity']['value'])[0]),
+                         ('FloatProperty', 1234.5))
+        self.assertEqual(lamp['LightColor']['struct'], 'Color')
+        cdo = {t['name']: t for t in self.actor.tags(self.actor.find('Default__ActorRc_C'))}
+        self.assertEqual((cdo['CustomTimeDilation']['type'], struct.unpack('<f', cdo['CustomTimeDilation']['value'])[0]),
+                         ('FloatProperty', 0.75))
+        mesh = {t['name']: t for t in self.actor.tags(self.actor.find('Mesh_GEN_VARIABLE'))}
+        self.assertEqual(struct.unpack('<3d', mesh['RelativeLocation']['value']), (0.0, 0.0, 50.0))
+
+    def test_the_scs_holds_a_node_per_component(self):
+        scs = {t['name']: t for t in self.actor.tags(self.actor.find('SimpleConstructionScript_0'))}
+        self.assertEqual(struct.unpack_from('<i', scs['AllNodes']['value'])[0], 4)         # Root, Mesh, Lamp, Counter
+        self.assertEqual(struct.unpack_from('<i', scs['RootNodes']['value'])[0], 1)        # Root; the others hang below it
+
+    def test_struct_defaults_and_enum_names(self):
+        row = self.pkgs['FActorRcRow']
+        d = {t['name'].split('_')[0]: t for t in row.struct(0).defaults}
+        self.assertEqual(struct.unpack('<i', d['N']['value'])[0], 7)
+        self.assertEqual((d['W']['type'], struct.unpack('<d', d['W']['value'])[0]), ('DoubleProperty', 2.5))
+        self.assertEqual(struct.unpack('<3d', d['V']['value']), (1.0, 2.0, 3.0))
+        self.assertEqual((d['On']['bool'], d['Text']['value']), (1, b'\x03\x00\x00\x00hi\x00'))
+        self.assertEqual(row.names[struct.unpack_from('<i', d['Mode']['value'])[0]], 'EActorRcMode::Done')
+        enum = self.pkgs['EActorRcMode']
+        b, at = enum.blob(0), enum.tags(0).end + 4                # past the lazy-object GUID bool
+        count = struct.unpack_from('<i', b, at)[0]
+        names = [(enum.names[struct.unpack_from('<i', b, at + 4 + 16 * i)[0]], struct.unpack_from('<q', b, at + 12 + 16 * i)[0])
+                 for i in range(count)]
+        self.assertEqual(names, [('EActorRcMode::Idle', 0), ('EActorRcMode::Busy', 1), ('EActorRcMode::Done', 2),
+                                 ('EActorRcMode::EActorRcMode_MAX', 3)])
+        self.assertEqual(at + 4 + 16 * count + 1, len(b))        # then the CppForm byte, and nothing more
+        self.assertIn('DisplayNameMap', [t['name'] for t in enum.tags(0)])
+
+
 if __name__ == '__main__':
     unittest.main()
