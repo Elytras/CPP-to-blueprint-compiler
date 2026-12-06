@@ -244,8 +244,11 @@ class Decoder:
     # -- reading
 
     def object(s, pkg, i):
-        """Export i's own properties, against its class's schema: Values, .end where they stopped."""
-        return s.read_struct(pkg, R(pkg.blob(i)), s.class_schema(pkg, pkg.exports[i]['cls']))
+        """Export i's own properties, against its class's schema: Values, .end where they stopped. A schema that
+        cannot be built (a parent package whose class body does not read) raises Undecodable too."""
+        try: schema = s.class_schema(pkg, pkg.exports[i]['cls'])
+        except (ValueError, IndexError, KeyError, struct.error) as e: raise Undecodable('the class schema: %s' % e)
+        return s.read_struct(pkg, R(pkg.blob(i)), schema)
 
     def checked(s, pkg, i):
         """object(), where what follows the values is what the loader reads after them, so a read that stops anywhere
@@ -259,7 +262,9 @@ class Decoder:
         if pkg.exports[i]['flags'] & RF_CLASS_DEFAULT_OBJECT:
             v.sparse = None
             if flag and -len(pkg.imports) <= flag <= len(pkg.exports):
-                v.sparse = s.read_struct(pkg, R(b, v.end + 4), s.class_schema(pkg, flag))
+                try: schema = s.class_schema(pkg, flag)
+                except (ValueError, IndexError, KeyError, struct.error) as e: raise Undecodable('the sparse class data: %s' % e)
+                v.sparse = s.read_struct(pkg, R(b, v.end + 4), schema)
                 if v.sparse.end == len(b): return v
             elif flag == 0 and v.end + 4 == len(b):
                 return v
@@ -271,7 +276,9 @@ class Decoder:
     def struct_defaults(s, pkg, i, at):
         """A UserDefinedStruct's default instance, at offset `at` of export i (UUserDefinedStruct::Serialize), the
         export's last bytes: a read that does not end there raises Undecodable."""
-        v = s.read_struct(pkg, R(pkg.blob(i), at), s.class_schema(pkg, i + 1))
+        try: schema = s.class_schema(pkg, i + 1)
+        except (ValueError, IndexError, KeyError, struct.error) as e: raise Undecodable('the struct schema: %s' % e)
+        v = s.read_struct(pkg, R(pkg.blob(i), at), schema)
         if v.end != len(pkg.blob(i)):
             raise Undecodable('the default instance ends at %d of %d' % (v.end, len(pkg.blob(i))))
         return v
@@ -282,6 +289,7 @@ class Decoder:
         with zeroes, then the non-zero values in schema order."""
         frags, masked = [], 0
         while True:
+            if r.o + 2 > len(r.b): raise Undecodable('a header past the end of the data')
             f = r.u16()
             frags.append((f & 0x7f, bool(f & 0x80), f >> 9))
             if f & 0x80: masked += f >> 9
@@ -289,6 +297,7 @@ class Decoder:
         mask = 0
         if masked:
             n = 1 if masked <= 8 else 2 if masked <= 16 else 4 * ((masked + 31) // 32)
+            if r.o + n > len(r.b): raise Undecodable('a zero mask past the end of the data')
             mask = int.from_bytes(r.b[r.o:r.o + n], 'little'); r.o += n
         slots = [(p, k) for p in schema for k in range(p.dim)]
         out, at, bit = Values(), 0, 0
