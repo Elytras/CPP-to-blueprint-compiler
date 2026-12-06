@@ -1758,8 +1758,8 @@ void FBlueprintClass::Finish()
         Ich.CreateBeforeSer.push_back(Exp(RowFirstOverride + int32(I)).V);
     Ich.Serialize = [=](FArc& Ar) {
         Tag(Ar, "Records", "ArrayProperty", [=](FArc& V) {
-            /* An array of structs carries one inner FPropertyTag between the count and the elements,
-               whose Size is their byte count - a zero there runs the loader off the end. */
+            /* An array of structs carries one inner FPropertyTag between the count and the elements, whose
+               Size is their byte count - a zero there runs the loader off the end (StructArray; none on 5.6). */
             FArc Elements(V.Owner());
             for (size_t I = 0; I < Overrides.size(); ++I)
             {
@@ -1775,16 +1775,7 @@ void FBlueprintClass::Finish()
                 }, "ComponentKey");
                 TagEnd(Elements);
             }
-
-            V.I32(int32(Overrides.size()));
-            V.Name("Records");
-            V.Name("StructProperty");
-            V.I32(int32(Elements.B.size()));
-            V.I32(0);                       // ArrayIndex
-            V.Name("ComponentOverrideRecord");
-            for (int32 I = 0; I < 4; ++I) V.U32(0);      // StructGuid
-            V.U8(0);                        // HasPropertyGuid
-            V.Append(Elements);
+            StructArray(V, "Records", "ComponentOverrideRecord", int32(Overrides.size()), Elements);
         }, "StructProperty");
         TagEnd(Ar);
         Ar.Bool(false);
