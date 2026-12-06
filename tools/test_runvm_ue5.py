@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 import runscript
@@ -41,14 +42,19 @@ class ParserTests(unittest.TestCase):
         self.assertEqual((n.val, mem), (1e10 + 1, 9))
 
     def test_vector_and_rotator_consts_are_doubles(self):
-        n, mem = self.walk(b'\x22' + struct.pack('<ddd', 1.5, 2.5, 3.5))
+        # Script.h 226-227: EX_RotationConst 0x22, EX_VectorConst 0x23
+        n, mem = self.walk(b'\x23' + struct.pack('<ddd', 1.5, 2.5, 3.5))
         self.assertEqual((n.val, mem), ({'X': 1.5, 'Y': 2.5, 'Z': 3.5}, 25))
-        n, _ = self.walk(b'\x23' + struct.pack('<ddd', 10, 20, 30))
+        n, _ = self.walk(b'\x22' + struct.pack('<ddd', 10, 20, 30))
         self.assertEqual(n.val, {'Pitch': 10, 'Yaw': 20, 'Roll': 30})
         n, mem = self.walk(b'\x41' + struct.pack('<fff', 1, 2, 3))
         self.assertEqual((n.val, mem), ({'X': 1, 'Y': 2, 'Z': 3}, 13))
         n, mem = self.walk(b'\x2b' + struct.pack('<10d', 0, 0, 0, 1, 4, 5, 6, 1, 1, 1))
         self.assertEqual((n.val['Rotation']['W'], n.val['Translation']['Y'], mem), (1, 5, 81))
+
+    def test_a_vector_const_is_a_vector_to_the_natives(self):
+        n, _ = self.walk(b'\x23' + struct.pack('<ddd', 3, 4, 12))
+        self.assertEqual(runscript.MATH5['VSize'](n.val), 13)
 
     def test_cast_tokens_are_5_6_numbers(self):
         # ECastToken was renumbered: ObjectToBool 1 and InterfaceToBool 2 read as 4.27's 0x47 / 0x49, the reals by name
@@ -59,6 +65,29 @@ class ParserTests(unittest.TestCase):
     def test_nothing_int32_carries_four_bytes(self):
         n, mem = self.walk(b'\x0c' + struct.pack('<i', 7))
         self.assertEqual((n.val, mem), (7, 5))
+
+
+class TagTests(unittest.TestCase):
+    """_tag_value5 on hand-made tag values; no package needed."""
+    def test_a_set_with_elements_to_remove_is_left_undecoded(self):
+        # FSetProperty::SerializeItem: the count of elements to remove, those elements, then Num and the elements. A
+        # delta against an archetype's set has some to remove: not decoded rather than read from the wrong place.
+        q = types.SimpleNamespace(type='SetProperty', subs=[types.SimpleNamespace(type='IntProperty')])
+        tag = lambda b: {'type': 'SetProperty', 'value': b}
+        self.assertEqual(runscript._tag_value5(None, 0, tag(struct.pack('<4i', 0, 2, 7, 9)), None, q, 0), (True, [7, 9]))
+        self.assertEqual(runscript._tag_value5(None, 0, tag(struct.pack('<4i', 1, 5, 1, 7)), None, q, 0), (False, None))
+
+
+class EngineTests(unittest.TestCase):
+    def test_ue5_of_reads_the_package_as_it_is_now(self):
+        # a test may compile a 4.27 and a 5.6 package to one path in one process
+        d = tempfile.mkdtemp()
+        try:
+            base = os.path.join(d, 'P')
+            for legacy, want in ((-7, False), (-8, True), (-7, False)):
+                with open(base + '.uasset', 'wb') as f: f.write(struct.pack('<Ii', 0x9E2A83C1, legacy))
+                self.assertEqual(runscript.ue5_of(base), want)
+        finally: shutil.rmtree(d, ignore_errors=True)
 
 
 @unittest.skipUnless(os.path.exists(EXE) and API, 'needs assetgen.exe and an RC UeApi')
@@ -120,6 +149,44 @@ class RcOracleTests(unittest.TestCase):
                 self.assertEqual(runscript.run(base, fn, runscript.class_defaults(base))[0], ret)
                 self.assertEqual(runvm.VM(base, **runscript.class_defaults(base)).call(fn), ret)
         self.assertEqual(runscript.class_defaults(self.base['MathRc']), {'Scale': 2.5, 'Big': 1e10})
+
+    def patched(self, mod, fn, edit):
+        """Runs `fn` of `mod` in both runners with its statements edited by edit(stmts) -> stmts; the two SystemExit
+        messages, which must agree."""
+        base, script_of, msgs = self.base[mod], runscript.script_of, []
+        stmts = edit(script_of(base, fn))
+        runscript.script_of = lambda b, f: stmts if (b, f) == (base, fn) else script_of(b, f)
+        try:
+            for runner in (lambda: runscript.run(base, fn), lambda: runvm.VM(base).call(fn)):
+                with self.assertRaises(SystemExit) as e: runner()
+                msgs.append(str(e.exception.code))
+        finally: runscript.script_of = script_of
+        self.assertEqual(msgs[0], msgs[1])
+        return msgs[0]
+
+    def test_a_double_through_a_native_float_ref_stops_the_run(self):
+        # FloatRefRc.Green without its __Single temps: BreakColor would write 4 bytes into each double local, and Green
+        # would read about 1e10 in game, not the 0.5 the unpatched tree returns
+        def drop_temps(stmts):
+            call = next(s for s in stmts if s.op == 0x68 and s.val == 'BreakColor')
+            singles = [k.val for k in call.kids[1:]]
+            call.kids[1:] = [s.kids[0] for s in stmts if s.op == 0x0F and s.kids[0].val in ('A', 'B', 'C', 'D')][:4]
+            return [s for s in stmts if not (s.op == 0x0F and (s.kids[0].val in singles or s.kids[1].op == 0x68
+                                                                and s.kids[1].kids[0].val in singles))]
+        self.assertEqual(runscript.run(self.base['FloatRefRc'], 'Green')[0], 0.5)
+        self.assertEqual(self.patched('FloatRefRc', 'Green', drop_temps),
+                         'BreakColor: native float& R onto the DoubleProperty A: the VM writes 4 bytes into an 8-byte double')
+
+    def test_a_double_into_a_native_float_parameter_stops_the_run(self):
+        # MathRc.NormalZ's Tolerance is a float literal; an EX_DoubleConst there writes 8 bytes into the native's float
+        def double_tolerance(stmts):
+            call = next(s.kids[1] for s in stmts if s.op == 0x0F and s.kids[1].op == 0x68 and s.kids[1].val == 'Normal')
+            self.assertEqual(call.kids[1].op, 0x1E)
+            call.kids[1] = runscript.Node(0x37, call.kids[1].mem)
+            call.kids[1].val = 1e-4
+            return stmts
+        self.assertEqual(self.patched('MathRc', 'NormalZ', double_tolerance),
+                         'Normal: native float Tolerance gets an EX_DoubleConst: the VM writes 8 bytes into a 4-byte float')
 
     def test_the_command_line_queue_144_names(self):
         # `runscript.py <build>/FloatRefRc Sum` printed "no script found" before the port

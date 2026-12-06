@@ -124,13 +124,12 @@ class P(W):
             out.append(a)
 
 
-def ue5_of(base, _cache={}):
+def ue5_of(base):
     """Whether base is a UE5 package (LegacyFileVersion -8 or below, as RogueCore's 5.6 ones are): its script is then
     read with the 5.6 operands (P5), its parameters and locals off invariants.Package, and the natives only 5.6 has
     answered from MATH5 / OUTS5. A 4.27 package takes none of that: what it runs is what it ran before S40's port."""
-    if base not in _cache:
-        with open(base + '.uasset', 'rb') as f: _cache[base] = uasset_io.summary(f.read())['ue5']
-    return _cache[base]
+    with open(base + '.uasset', 'rb') as f: _, legacy = struct.unpack('<Ii', f.read(8))
+    return legacy <= -8                 # uasset_io.summary's 'ue5', read fresh: a test may recompile base in place
 
 
 # ECastToken on 5.6 (Script.h 319-323), renumbered from 4.27's: ObjectToBool and InterfaceToBool by 4.27's numbers,
@@ -149,8 +148,8 @@ class P5(P, W5):
         n = Node(op, mem)
         xyz = lambda read, names='X Y Z': dict(zip(names.split(), (read(), read(), read())))
         if op == 0x37: n.val = s.f64()
-        elif op == 0x22: n.val = xyz(s.f64)
-        elif op == 0x23: n.val = xyz(s.f64, 'Pitch Yaw Roll')
+        elif op == 0x23: n.val = xyz(s.f64)                         # EX_VectorConst (Script.h 227)
+        elif op == 0x22: n.val = xyz(s.f64, 'Pitch Yaw Roll')       # EX_RotationConst (226)
         elif op == 0x41: n.val = xyz(s.f32)
         elif op == 0x2B:                                             # rotation (a quat), translation, scale: doubles
             n.val = {'Rotation': dict(zip('XYZW', (s.f64(), s.f64(), s.f64(), s.f64()))),
@@ -367,7 +366,8 @@ def _tag_value5(pkg, i, t, sp, q, depth):
     """(decoded, value) of what a 5.6 tag holds that _tag_value does not read: an LWC struct of doubles, the containers
     (an array, a set, a map: their elements as below) and a soft path. (False, None) leaves it to _tag_value. A
     container's value is its elements and nothing else on 5.6 (no inner tag); a set and a map lead with the count of
-    elements to remove, 0 in a cooked default."""
+    elements to remove (FSetProperty / FMapProperty::SerializeItem), 0 unless the default is a delta against an
+    archetype's, which is left undecoded."""
     ty, b = t['type'], bytes(t['value'])
     if ty == 'StructProperty' and q.type == 'StructProperty' and t.get('struct') in IMMUTABLE:
         fmt, members = IMMUTABLE5.get(t['struct'], IMMUTABLE[t['struct']])
@@ -375,7 +375,12 @@ def _tag_value5(pkg, i, t, sp, q, depth):
         return True, {m: x for m, x in zip(members.split(), struct.unpack(fmt, b)) if x}
     if ty in ('SoftObjectProperty', 'SoftClassProperty'): return True, _soft_path5(pkg, b, 0)[0]
     if ty not in ('ArrayProperty', 'SetProperty', 'MapProperty') or q.type != ty: return False, None
-    o = 4 if ty != 'ArrayProperty' else 0
+    o = 0
+    if ty != 'ArrayProperty':
+        # a delta against an archetype's set or map (a child Blueprint's default) lists elements to remove first:
+        # not decoded, so the member is left out rather than read from the wrong place
+        if struct.unpack_from('<i', b, 0)[0]: return False, None
+        o = 4
     n, o = struct.unpack_from('<i', b, o)[0], o + 4
     out = {} if ty == 'MapProperty' else []
     for _ in range(n):
@@ -756,6 +761,47 @@ MATH5 = {
 # FLinearColor::BreakColor (KismetMathLibrary.inl) writes each float& from the color's own members.
 OUTS5 = {'BreakColor': lambda ev, store, a: [store(a[k + 1], m) for k, m in enumerate(_members(ev(a[0]), 'R G B A'))
                                              if k + 1 < len(a)] and None}
+# The natives above whose parameters are a native float (RC's UeApi, Engine.h), by argument index; '&' marks a float&
+# the native writes. A Blueprint real is a double on 5.6, so each takes a float temp and a conversion (FloatRefRc's
+# __Single0__.., MathRc's Tolerance literal): a double handed straight in is what double_into_float5 stops.
+FLOAT_PARAMS5 = {'BreakColor': {1: 'R&', 2: 'G&', 3: 'B&', 4: 'A&'}, 'Normal': {1: 'Tolerance'}}
+
+
+def _double_arg(n, type_of):
+    """What makes argument node n a double, for double_into_float5's message; None when it is not one (or unknown)."""
+    if n.op in (0x19, 0x1A): return _double_arg(n.kids[1], type_of)
+    if n.op == 0x37: return 'an EX_DoubleConst'
+    if n.op == 0x38 and n.val == 'FloatToDouble': return 'a FloatToDouble cast'
+    if n.op in (0x1C, 0x46, 0x68) and n.val == 'Conv_FloatToDouble': return 'Conv_FloatToDouble'
+    if n.op in (0, 1, 0x48) and type_of(n) == 'DoubleProperty': return 'the DoubleProperty ' + n.val
+    if n.op == 0x42 and any("'%s'" % st in getattr(n, 'owner', '') for st in IMMUTABLE5):
+        return 'the double member ' + n.val
+    return None
+
+
+def double_into_float5(name, kids, type_of):
+    """Stops a 5.6 run where a native float parameter gets a double, which the game does not survive as the oracle
+    would: through a float& (StepCompiledInRef hands the native the variable's own address) the native writes 4 bytes
+    into the double's low half and leaves the other half, so FloatRefRc's Green would read about 1e10, not 0.5; by
+    value the double's 8 bytes land in the thunk's 4-byte float. type_of(node) is a variable node's FProperty class,
+    None when unknown. run() and runvm call it before any 5.6 native, whoever answers the call."""
+    for k, param in FLOAT_PARAMS5.get(name, {}).items():
+        what = _double_arg(kids[k], type_of) if k < len(kids) else None
+        if what and param.endswith('&'):
+            raise SystemExit('%s: native float& %s onto %s: the VM writes 4 bytes into an 8-byte double'
+                             % (name, param[:-1], what))
+        if what: raise SystemExit('%s: native float %s gets %s: the VM writes 8 bytes into a 4-byte float'
+                                  % (name, param, what))
+
+
+def class_props5(base):
+    """name -> FProperty class of the properties of base's class (<base name>_C) on a 5.6 package, read fresh;
+    {} without one. What an instance variable is, for double_into_float5."""
+    import invariants
+    pkg = invariants.Package(base)
+    k = pkg.find(os.path.basename(base) + '_C')
+    st = pkg.struct(k) if k is not None else None
+    return {p.name: p.type for p in getattr(st, 'props', None) or []}
 
 
 # Container library calls see their argument NODES, so an out-parm can be written. A TSet is a list of
@@ -1011,6 +1057,7 @@ def run(base, function, self_vars=None, **parms):
     self_vars = self_vars if self_vars is not None else {}
     types = props_of(base, function)
     ue5 = ue5_of(base)
+    type_of = lambda n: types.get(n.val) if n.op in (0, 0x48) else class_props5(base).get(n.val) if n.op == 1 else None
 
     def addressable(n):
         if n.op in (0x42, 0x6B) and n.kids[0].op not in ADDRESSABLE:
@@ -1101,6 +1148,7 @@ def run(base, function, self_vars=None, **parms):
                 if name in outs and a.op in ADDRESSABLE: store(a, callee.get(name, 0))
             return r
         if o in (0x1C, 0x46, 0x68): native_refs(n)
+        if o in (0x1C, 0x46, 0x68) and ue5: double_into_float5(n.val, n.kids, type_of)
         if o in (0x1C, 0x46, 0x68) and n.val in CONTAINERS: CONTAINER_CALLS.append(n.val)
         if o in (0x1C, 0x46, 0x68) and n.val == 'Map_Find' and n.kids[2].op in (0, 0x48) and types.get(n.kids[2].val) in BARE_CONTAINERS:
             # execMap_Find writes in place only into the map's value property class, and a container value is its

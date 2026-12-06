@@ -224,6 +224,11 @@ class VM:
             assert n.owner.endswith(':' + fn), '%s uses %s of %s, a property of another function' % (fn, n.val, n.owner)
             return n.val
 
+        def type_of(n):
+            """A variable node's FProperty class, for runscript.double_into_float5."""
+            if n.op in (0, 0x48): return runscript.props_of(s.base, fn).get(n.val)
+            return runscript.class_props5(s.base).get(n.val) if n.op == 1 else None
+
         def ev(n, ctx=me, keep=False):
             o = n.op
             if o in (0, 0x48): return env.get(local(n), 0)
@@ -324,6 +329,7 @@ class VM:
                 return None if r is STALE and not keep else r
             if o in (0x1B, 0x45, 0x1C, 0x46, 0x68):
                 runscript.native_refs(n)
+                if s.ue5: runscript.double_into_float5(name, n.kids, type_of)
                 if name.startswith(('Array_', 'Set_', 'Map_')) and n.kids and n.kids[0].op in (0x19, 0x1A) \
                         and ev(n.kids[0].kids[0]) in (None, 0):
                     # The container is a member of a null object, so the thunk finds no container property: it sets
