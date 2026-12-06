@@ -10438,6 +10438,49 @@ opnd_dispatch_ref_refused()
 opnd_callspace()
 print('ok  OpndCallspace: an authority-only / cosmetic static is called through a context, so GetFunctionCallspace '
       'can absorb it')
+
+
+def opnd_skip_ref_args():
+    """OpndSkipRefArgs: a delegate and a vector literal passed to the const reference parameters of two authority-only
+    FSD statics. Where the engine runs the call (the host) each native gets what C++ passed; where it skips it (a
+    client), SkipFunction steps each argument, a reference parameter's with a null result (runvm's `absorbed`), and no
+    argument may write through that: a bare EX_InstanceDelegate there crashed EEE's clients in
+    EEE_Spawner::HandleCallback. Callback is `const FDelegate&` in the engine (Dumper-7: ConstParm, OutParm,
+    ReferenceParm), spelled by value in UeApi: ValueRefs.json names it. RegisterForKeepInsideWorld (authority-only)
+    gets nullptr for its `AActor* const&`, which needs a local of the parameter's type. PlayEffect, a native class's
+    BlueprintImplementableEvent, has no FUNC_Native: it runs as script everywhere, and ProcessScriptFunction steps its
+    `const FVector&` with no buffer the same way (the `absorbed` model fits it: no override, nothing runs)."""
+    base = asset('OpndSkipRefArgs')
+    with open(os.path.join(UEAPI, 'ValueRefs.json'), encoding='utf-8') as f:
+        assert json.load(f).get('FSD.SpawningBlueprintLibrary.SpawnEnemiesAtLocationWithCallback') == [4]
+    host = VM(base, {'GetPlayersInRange': lambda vm, ctx, *a: ['P1', 'P2']}, Fx=Obj('ExplosiveSpoilsEffect'))
+    host.call('Spawn')
+    assert host.call('Near') == 2
+    host.call('Keep')
+    (spawn, _, sa), (near, _, na), (keep, _, ka) = host.log
+    assert (spawn, sa[4], near, na[1], keep, ka[1]) == (
+        'SpawnEnemiesAtLocationWithCallback', ('delegate', 'Spawned', host.self), 'GetPlayersInRange', [1.0, 2.0, 3.0],
+        'RegisterForKeepInsideWorld', None), host.log
+    client = VM(base, {}, Fx=Obj('ExplosiveSpoilsEffect'))
+    client.absorbed = {'SpawnEnemiesAtLocationWithCallback': ((4,), None), 'GetPlayersInRange': ((1,), []),
+                       'RegisterForKeepInsideWorld': ((1,), None), 'PlayEffect': ((0,), None)}
+    client.call('Spawn')
+    proves('finding-actors-and.spawnenemiesatlocationwithcallback')
+    assert client.call('Near') == 0, client.log
+    client.call('Keep')
+    client.call('Blast')
+    assert [a for _, _, a in client.log] == [['SpawnEnemiesAtLocationWithCallback'], ['GetPlayersInRange'],
+                                             ['RegisterForKeepInsideWorld'], ['PlayEffect']], client.log
+    # The rule reads the engine's parameter flags off the dump (--sdk); without it every FSD native's are unknown
+    # and it finds nothing either way.
+    if SDK:
+        found = operand_findings(base, ['out_args_addressable'])
+        assert not found, found[0][2]
+
+
+opnd_skip_ref_args()
+print('ok  OpndSkipRefArgs: a delegate or literal for a const reference of a native the engine may skip is a local, '
+      'which SkipFunction steps safely')
 opnd_latent_hit()
 print('ok  OpndLatentHit: a latent call in an event override taking a const reference (ReceiveHit), the stub copying '
       'it into the frame through EX_LocalOutVariable')
