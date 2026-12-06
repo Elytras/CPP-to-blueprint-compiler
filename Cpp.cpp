@@ -5504,14 +5504,16 @@ bool FCompiler::IsSingleNative(const FRecord& R) const
 }
 
 /* A place holding a native 4-byte float: a float member of a /Script/ class or struct (`Actor->CustomTimeDilation`), or
-   an element of a native TArray<float> (`Cpd.Data[I]`). A `float&` of the mod's, a double, cannot name it, so a call
-   that binds one gets a copy, stored back after it (LowerCopyBack, from LowerCallBody). */
+   an element of a native TArray<float> (`Cpd.Data[I]`) or of one laid over memory (`(*(TArray<float>*)P)[I]`, `(*A)[I]`,
+   a `TArray<float>& R = *A`'s `R[I]`: ArrayThrough's float view). A `float&` of the mod's, a double, cannot name it, so
+   a call that binds one gets a copy, stored back after it (LowerCopyBack, from LowerCallBody). */
 bool IsTArrayElement(const Json& N);
 bool FCompiler::IsNativeSingleLvalue(const Json& Arg) const
 {
     const Json* Bare = PeelLvalue(&Arg);
     if (!IsUE5() || !Bare || StripTypeKeywords(TypeOf(*Bare)) != "float") return false;
     const Json* Member = IsTArrayElement(*Bare) ? PeelLvalue(Nth(*Bare, 1)) : Bare;
+    if (Member != Bare && Member && IsDerefLvalue(*Member)) return true;
     if (!Member || Kind(*Member) != "MemberExpr") return false;
     const auto It = FieldOwner.find(Member->value("referencedMemberDecl", std::string()));
     const FRecord* R = It == FieldOwner.end() ? nullptr : Find(It->second);
@@ -9616,12 +9618,16 @@ static void Locators(const Json& N, bool& bReads, bool& bActs)
         bReads = bActs = true;
 }
 
-/* A fresh local initialised from Init, declared into Pre; returns an rvalue read of it. */
+/* A fresh local initialised from Init, declared into Pre; returns an rvalue read of it. A raw pointer Init keeps its
+   spelling (NormalizePointers' origQualType), so `*Local` still knows what it points at: a copy-back's `(*A)[I]`. */
 Json FCompiler::SynthLocal(const std::string& Type, const Json& Init, Json& Pre)
 {
     const int32 N = ReadTmpCounter++;
     const std::string Id = "upd" + std::to_string(N), LocalN = "__Upd" + std::to_string(N) + "__";
-    const Json T = { { "qualType", Type } };
+    Json T = { { "qualType", Type } };
+    if (const auto It = Init.find("type"); It != Init.end() && It->is_object() && It->contains("origQualType")
+        && StripTypeKeywords(It->value("qualType", std::string())) == Type)
+        T["origQualType"] = (*It)["origQualType"];
     Pre.push_back({ { "kind", "DeclStmt" }, { "inner", Json::array({
         { { "kind", "VarDecl" }, { "id", Id }, { "name", LocalN }, { "type", T }, { "init", "c" }, { "inner", Json::array({ Init }) } } }) } });
     const Json Ref = { { "kind", "DeclRefExpr" }, { "type", T }, { "valueCategory", "lvalue" },
@@ -10346,6 +10352,14 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
             Ret = ReturnPartOf(Ret);
             while (!Ret.empty() && Ret.back() == ' ') Ret.pop_back();
             Out.bSingleResult = StripTypeKeywords(Ret) == "float";
+            /* A native TArray<float> result is an FScriptArray of 4-byte floats, which a local of the mod's floats
+               (doubles) would read at an 8-byte stride, past its allocation, and grow past it (S40). */
+            if (HoldsNativeSingle(Ret))
+            {
+                *Err = MethodName + " returns a native " + StripTypeKeywords(Ret) + ", whose elements are 4-byte floats on "
+                       "UE5, where the mod's float is a double: no variable of the mod's can hold it (S40)";
+                return false;
+            }
         }
         if (Decl != R->Methods.end())
         {
@@ -10550,8 +10564,20 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
     std::vector<const Json*> CalledParms;
     if (FullDecl)
         ForEach(*FullDecl, [&](const Json& C) { if (Kind(C) == "ParmVarDecl" && !C.value("isImplicit", false)) CalledParms.push_back(&C); });
-    if (CalledParms.size() != (Receiver ? 1u : 0u) + (CallExprNode.contains("inner") ? CallExprNode["inner"].size() - 1 : 0u))
-        CalledParms.clear();
+    const size_t Given = (Receiver ? 1u : 0u) + (CallExprNode.contains("inner") ? CallExprNode["inner"].size() - 1 : 0u);
+    /* UE5 (S40): the native's parameters as the call gives them, for SingleArg. A call to genueapi's overload that leaves
+       out the world context or the latent info finds the full declaration (FullDecl), which CalledParms drops for its
+       arity, and its float arguments would go into the 4-byte parameters as doubles; without those two it lines up. */
+    std::vector<const Json*> SingleParmDecls;
+    if (bSingleParms)
+    {
+        SingleParmDecls = CalledParms;
+        if (SingleParmDecls.size() != Given)
+            SingleParmDecls.erase(std::remove_if(SingleParmDecls.begin(), SingleParmDecls.end(), [](const Json* P) {
+                return IsWcoName(Name(*P)) || StripTypeKeywords(TypeOf(*P)) == "FLatentActionInfo"; }), SingleParmDecls.end());
+        if (SingleParmDecls.size() != Given) SingleParmDecls.clear();
+    }
+    if (CalledParms.size() != Given) CalledParms.clear();
     std::vector<std::pair<const Json*, std::string>> CopyBacks;
     for (size_t I = Receiver ? 1 : 0, At = 1; I < CalledParms.size(); ++I, ++At)
         if (const Json Arg = Unalias(CallExprNode["inner"][At]); IsUnreferenceable(*CalledParms[I], Arg)
@@ -10585,8 +10611,24 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
             return ImportedParamSignature(*Owner, Method, I, BP, &Sig) ? Sig : Null();
         });
         const Json* Wild = bWildcard ? WildcardOperand(ParmType, Arg) : nullptr;
+        /* UE5, a native TArray<float> parameter (S40): its elements are 4-byte floats, so it takes only an array that holds
+           4-byte floats too, a native one (`Cpd.Data`) or one laid over memory. The mod's own float array holds doubles,
+           which the native would read as floats, and an out array it fills would be read at the wrong stride. The
+           argument's own type says it: CalledParms is empty for a call to the overload that leaves the world context
+           out, and clang binds a container only to a parameter of its own type. A wildcard takes any array as it is. */
+        std::string ArgType = TypeOf(*Arg);
+        while (!ArgType.empty() && (ArgType.back() == '&' || ArgType.back() == ' ')) ArgType.pop_back();
+        const bool bSingleCont = bSingleParms && !bWildcard && HoldsNativeSingle(ArgType) && Kind(C) != "CXXDefaultArgExpr";
+        AllowSingleElems = bSingleCont && IsSingleArray(ArgType);
         bOk = LowerArg(Wild ? *Wild : *Arg, BP, A, Err);
-        if (bOk && bSingleParms && I < CalledParms.size()) bOk = SingleArg(TypeOf(*CalledParms[I]), MethodName, BP, A, Err);
+        if (bOk && bSingleCont && !A.bSingleElems)
+        {
+            *Err = MethodName + ": its argument " + std::to_string(I + 1) + " is a " + StripTypeKeywords(ArgType) + ", whose "
+                   "native side holds 4-byte floats on UE5, and the mod's float is a double: pass a native TArray<float> "
+                   "(a /Script/ member such as FCustomPrimitiveData::Data, or one laid over memory), not one of the mod's (S40)";
+            bOk = false;
+        }
+        if (bOk && bSingleParms && I < SingleParmDecls.size()) bOk = SingleArg(TypeOf(*SingleParmDecls[I]), MethodName, BP, A, Err);
         if (bOk) Out.Args.push_back(A);
         Defaulted.push_back(Kind(C) == "CXXDefaultArgExpr");
     });
