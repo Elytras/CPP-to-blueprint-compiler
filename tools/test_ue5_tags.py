@@ -191,5 +191,148 @@ class FloatRefOnObjectTests(unittest.TestCase):
         self.assertEqual(calls, [False])                    # one call, inside an EX_Context of PC
 
 
+def compile_rc(name, source, include=False):
+    """Compiles source (BpMods/RC/<name>.cpp when None) for RC into a temp folder: (run, Package or None). The copy
+    sits in <temp>/src beside AssetGen's include/ (with `include`), so a BpMods/RC source's ../../AssetGen/include/ is
+    rewritten to ../include/."""
+    out = tempfile.mkdtemp()
+    os.makedirs(os.path.join(out, 'src'))
+    if source is None:
+        with open(os.path.join(REPO, 'BpMods', 'RC', name + '.cpp'), encoding='utf-8-sig') as f:
+            source = f.read()
+        include = include or '../../AssetGen/include/' in source
+        source = source.replace('../../AssetGen/include/', '../include/')
+    if include: shutil.copytree(os.path.join(REPO, 'AssetGen', 'include'), os.path.join(out, 'include'))
+    src = os.path.join(out, 'src', name + '.cpp')
+    with open(src, 'w', encoding='utf-8') as f:
+        f.write(source)
+    run = subprocess.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+    found = glob.glob(os.path.join(out, 'out', '**', name + '.uasset'), recursive=True)
+    return run, invariants.Package(found[0][:-7]) if run.returncode == 0 and found else None
+
+
+def called(pkg, fn):
+    return [pkg.path(op[1]).split(':')[-1] for n in pkg.script(pkg.find(fn)) for m in n.walk() for op in m.ops
+            if op[0] == 'obj' and op[1] < 0]
+
+
+@unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
+class FloatArrayTests(unittest.TestCase):
+    """A native TArray<float> (FCustomPrimitiveData::Data) taken element by element, and a float stored through a pointer:
+    BpMods/RC/FloatArrayRc.cpp, whose values the RC bpcheck run checks (tools/rcq-jobs/36-bpcheck-lwc.json)."""
+    @classmethod
+    def setUpClass(cls):
+        cls.proc, cls.pkg = compile_rc('FloatArrayRc', None)
+
+    def test_it_compiles(self):
+        self.assertEqual(self.proc.returncode, 0, self.proc.stdout + self.proc.stderr)
+        self.assertEqual(invariants.check(self.pkg, ['typing_opcodes_known', 'struct_body_exact', 'payload_exact']), [])
+
+    def test_an_element_read_is_widened(self):
+        self.assertIn('Conv_FloatToDouble', called(self.pkg, 'AddRead'))
+        self.assertIn('Conv_FloatToDouble', called(self.pkg, 'SumLoop'))     # the range-for's by-value element
+
+    def test_an_item_goes_in_as_four_bytes(self):
+        # Add's constant item is an EX_FloatConst; Rounds' parameter, a double, goes through Conv_DoubleToFloat
+        ops = [m.op for n in self.pkg.script(self.pkg.find('AddRead')) for m in n.walk()]
+        self.assertIn(0x1E, ops)
+        self.assertIn('Conv_DoubleToFloat', called(self.pkg, 'Rounds'))
+
+    def test_an_element_store_and_an_update_narrow_the_value(self):
+        self.assertIn('Conv_DoubleToFloat', called(self.pkg, 'SetIndex'))   # `[0] += 0.25`: a double sum stored
+        self.assertIn('Conv_DoubleToFloat', called(self.pkg, 'RefLoop'))    # `V *= 2` through a float& loop variable
+
+    def test_get_fills_a_four_byte_temp(self):
+        st = self.pkg.struct(self.pkg.find('GetOut'))
+        self.assertIn('FloatProperty', [p.type for p in st.props])
+        self.assertTrue({'Array_Get', 'Conv_FloatToDouble'} <= set(called(self.pkg, 'GetOut')))
+
+    def test_a_float_store_through_a_pointer_narrows_the_value(self):
+        self.assertIn('Conv_DoubleToFloat', called(self.pkg, 'PtrWrite'))
+
+    def test_a_float_ref_bound_to_a_native_float_is_stored_back(self):
+        # Bump(float&) on Cpd.Data[1] and on Tint.G: a double copy each, narrowed back into the four bytes after the call
+        self.assertEqual(called(self.pkg, 'RefArg').count('Conv_DoubleToFloat'), 2)
+        self.assertIn('a native 4-byte float', self.proc.stdout)
+
+    def test_a_float_ref_bound_through_memory_is_stored_back(self):
+        # Bump on (*A)[1] and on (*(TArray<float>*)H)[2]: each call on a double copy is followed by a statement that
+        # narrows it back into the four bytes (ArrayThrough's float view), before the next call or the return
+        stmts = self.pkg.script(self.pkg.find('RefThru'))
+        def calls(n): return [self.pkg.path(op[1]).split(':')[-1] for m in n.walk() for op in m.ops if op[0] == 'obj' and op[1] < 0]
+        bumps = [i for i, n in enumerate(stmts) if any(op == ('name', 'Bump') for m in n.walk() for op in m.ops)]
+        self.assertEqual(len(bumps), 2)
+        for i, j in zip(bumps, bumps[1:] + [len(stmts)]):
+            self.assertTrue(any('Conv_DoubleToFloat' in calls(n) for n in stmts[i + 1:j]), i)
+
+    def test_native_float_arrays_meet_only_native_ones(self):
+        def build(body, extra=()):
+            src = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
+                                *extra, 'UE_MOD_PACKAGE("/Game/_ElytrasMods/NativeArrRc");', 'class NativeArrRc : public UObject {',
+                                'public:', '  FCustomPrimitiveData Cpd;', '  ' + body, '};', ''])
+            return compile_rc('NativeArrRc', src)
+        # the mod's TArray<float> (doubles) to a native's TArray<float> in and out: refused
+        run, _ = build('int F() { TArray<float> In; In.Add(100.0f); TArray<float> Out; '
+                       'UAudioMixerBlueprintLibrary::GetMagnitudeForFrequencies(In, Out, nullptr); return Out.Num(); }',
+                       ['#include "UeApi/AudioMixer.h"'])
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('GetMagnitudeForFrequencies: its argument 1 is a TArray<float>', run.stdout + run.stderr)
+        # a native TArray<float> result: refused, kept or not
+        for body in ('int F(UNiagaraComponent* C) { TArray<float> R = UNiagaraDataInterfaceArrayFunctionLibrary::'
+                     'GetNiagaraArrayFloat(C, FName("X")); return R.Num(); }',
+                     'void F(UNiagaraComponent* C) { UNiagaraDataInterfaceArrayFunctionLibrary::GetNiagaraArrayFloat(C, FName("X")); }'):
+            run, _ = build(body, ['#include "UeApi/Niagara.h"'])
+            self.assertNotEqual(run.returncode, 0, body)
+            self.assertIn('returns a native TArray<float>', run.stdout + run.stderr, body)
+        # native to native: both hold 4-byte floats, so the member goes in as it is
+        run, pkg = build('void F(UPrimitiveComponent* C) { C->SetCustomPrimitiveDataFloatArray(0, Cpd.Data); }')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('SetCustomPrimitiveDataFloatArray', called(pkg, 'F'))
+
+    def test_a_float_argument_without_the_world_context_is_narrowed(self):
+        # SetGlobalTimeDilation(float) is genueapi's overload without the world context: its float is still 4 bytes
+        src = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
+                            'UE_MOD_PACKAGE("/Game/_ElytrasMods/WcoFloatRc");', 'class WcoFloatRc : public UObject {',
+                            'public:', '  void F(float D) { UGameplayStatics::SetGlobalTimeDilation(D * 0.5f); }', '};', ''])
+        run, pkg = compile_rc('WcoFloatRc', src)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('Conv_DoubleToFloat', called(pkg, 'F'))
+
+    def test_read_double_reads_eight_bytes(self):
+        st = self.pkg.struct(self.pkg.find('ReadDoubleBits'))
+        self.assertIn('DoubleProperty', [p.type for p in st.props if p.flags & invariants.CPF_ReturnParm])
+        self.assertNotIn('Conv_FloatToDouble', called(self.pkg, 'ReadDoubleBits'))
+
+    def test_a_whole_copy_is_refused(self):
+        for body in ('TArray<float> L = Cpd.Data; return L.Num();', 'Cpd.Data = TArray<float>(); return 0;',
+                     'TArray<float> L; L.Append(Cpd.Data); return L.Num();',
+                     'TArray<float>& A = Cpd.Data; return A.Num();'):
+            src = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
+                                'UE_MOD_PACKAGE("/Game/_ElytrasMods/CopyRc");', 'class CopyRc : public UObject {',
+                                'public:', '  FCustomPrimitiveData Cpd;', '  int Copy() { ' + body + ' }', '};', ''])
+            run, _ = compile_rc('CopyRc', src)
+            self.assertNotEqual(run.returncode, 0, body)
+            self.assertIn('TArray<float>', run.stdout + run.stderr, body)
+
+
+@unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
+class ReadDoubleTests(unittest.TestCase):
+    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/Engine.h"', '#include "../include/Intrin.h"',
+                           'UE_MOD_PACKAGE("/Game/_ElytrasMods/DoubleViewRc");',
+                           'class DoubleViewRc : public UObject {', 'public:',
+                           '  double ReadAt(int64 A) { return __ReadDouble__(A); }', '};', ''])
+
+    def test_a_double_read_is_eight_bytes_into_a_double_with_no_conversion(self):
+        # the int64 view's element (an 8-byte Int64Property copy) is stepped straight into the DoubleProperty return
+        # value: the double's bits, which nothing widens or narrows. Its value in game is RC's to show (rcq).
+        run, pkg = compile_rc('DoubleViewRc', self.SOURCE, include=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        st = pkg.struct(pkg.find('ReadAt'))
+        self.assertIn('DoubleProperty', [p.type for p in st.props if p.flags & invariants.CPF_ReturnParm])
+        names = called(pkg, 'ReadAt')
+        self.assertNotIn('Conv_FloatToDouble', names)
+        self.assertIn('FDerefI64View', [o['name'] for o in pkg.imports + pkg.exports])
+
+
 if __name__ == '__main__':
     unittest.main()
