@@ -12,7 +12,9 @@ BP_CLASSES = ('BlueprintGeneratedClass', 'WidgetBlueprintGeneratedClass', 'AnimB
 
 def _tags_in(pkg, b, at=0):
     """The FPropertyTags of a tag list inside a value's bytes (a struct written as tags), as Package.tags reads an
-    export's: name, type, size, index, struct / bool / enum / inner / value type, the value's bytes."""
+    export's: name, type, size, index, struct / bool / enum / inner / value type, the value's bytes. A 5.x package's
+    in the 5.6 grammar (_tags_in5)."""
+    if getattr(pkg, 'ue5', False): return _tags_in5(pkg, b, at)
     r, out = Rd(b, at), TagList()
     while True:
         name = pkg._name(r)
@@ -31,10 +33,39 @@ def _tags_in(pkg, b, at=0):
     return out
 
 
+def _tags_in5(pkg, b, at):
+    """_tags_in on a 5.x package: per tag the name, the type as a pre-order (FName, inner count) tree, the size, a flags
+    byte (HasArrayIndex 1, HasPropertyGuid 2, HasPropertyExtensions 4, BoolTrue 0x10) and what those flag
+    (Package._tags5, which reads an export's list the same way)."""
+    r, out = Rd(b, at), TagList()
+    def node():
+        name = pkg._name(r)
+        return name, [node() for _ in range(r.i32())]
+    while True:
+        name = pkg._name(r)
+        if name == 'None': break
+        (kind, kids), t = node(), dict(name=name)
+        t['type'], t['size'] = kind, r.i32()
+        flags = r.u8()
+        t['index'] = r.i32() if flags & 1 else 0
+        if kind == 'StructProperty' and kids: t['struct'] = kids[0][0]
+        elif kind == 'BoolProperty': t['bool'] = 1 if flags & 0x10 else 0
+        elif kind in ('ByteProperty', 'EnumProperty'): t['enum'] = kids[0][0] if kids else 'None'
+        elif kind in ('ArrayProperty', 'SetProperty') and kids: t['inner'] = kids[0][0]
+        elif kind == 'MapProperty' and len(kids) == 2: t['inner'], t['value_type'] = kids[0][0], kids[1][0]
+        if flags & 2: r.o += 16
+        if flags & 4: r.o += 1
+        t['at'] = r.o; t['value'] = b[r.o:r.o + t['size']]; r.o += t['size']
+        out.append(t)
+    out.end = r.o
+    return out
+
+
 def _struct_elements(pkg, t):
-    """An ArrayProperty tag of structs: each element's tag list (after the count and the 49-byte inner tag)."""
+    """An ArrayProperty tag of structs: each element's tag list (after the count and the 49-byte inner tag; on 5.x
+    right after the count, which 5.6 follows with no inner tag, PropertyArray.cpp 660)."""
     v, out = t['value'], []
-    at = 4 + 49
+    at = 4 if getattr(pkg, 'ue5', False) else 4 + 49
     for _ in range(_st.unpack_from('<i', v)[0]):
         tl = _tags_in(pkg, v, at); out.append(tl); at = tl.end
     return out

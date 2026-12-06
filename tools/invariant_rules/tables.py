@@ -5,7 +5,7 @@ dependency list, each export's archetype - and the few payload facts that are re
 reference, each export's SerialSize, the SuperIndex a struct body repeats). Each rule cites the UE 4.27 source that
 makes it one. The header is re-read raw here (indices unformatted, negative ones kept) because Package._name formats
 and a negative index would wrap in Python."""
-import collections, copy
+import collections, copy, os
 import invariants
 import uasset_io
 
@@ -793,6 +793,34 @@ def _ism_tail(b, at, hierarchical):
 ISM_CLASSES = {'InstancedStaticMeshComponent': False, 'HierarchicalInstancedStaticMeshComponent': True}
 
 
+def _bounds_once(pkg, k):
+    """bComputeBoundsOnceForGame as a 5.x component export holds it when USceneComponent::Serialize tests it: its own
+    tag, else its archetype's (the export's template, then that object's own: in this package, or a /Game package where
+    find_package looks, or beside this one as `assetgen compile` writes a mod's packages; a CDO's template is its parent
+    class's CDO). A /Script archetype, one not found, or one in an unversioned package whose tags are not listed ends
+    the walk at the engine's default, false."""
+    for _ in range(32):
+        for tg in pkg.tags(k):
+            if tg['name'] == 'bComputeBoundsOnceForGame': return bool(tg.get('bool'))
+        tmpl = pkg.exports[k]['tmpl']
+        if tmpl > 0: k = tmpl - 1; continue
+        if tmpl == 0: return False
+        top = tmpl
+        while pkg.obj(top)['outer']: top = pkg.obj(top)['outer']
+        name = pkg.obj(top)['name']
+        if not name.startswith('/Game/'): return False
+        base = find_package(pkg, name)
+        beside = os.path.join(os.path.dirname(pkg.base), name.rsplit('/', 1)[-1])
+        if not base and os.path.exists(beside + '.uasset'): base = beside
+        if not base: return False
+        # matched below the package name, which a package outside a Content folder does not know
+        want, pkg = pkg.path(tmpl)[len(name):].lower(), invariants.load(base)
+        own = len(pkg.package_name())
+        k = next((i for i in range(len(pkg.exports)) if pkg.path(i + 1)[own:].lower() == want), None)
+        if k is None: return False
+    return False
+
+
 @rule
 def payload_exact(pkg):
     """A non-struct export reads to exactly its SerialSize: the EDL checks the bytes Serialize consumed against it and a
@@ -805,8 +833,9 @@ def payload_exact(pkg):
     CDOs are cdo_body_exact's, structs struct_body_exact's.
     On 5.x every UActorComponent then reads UCSModifiedProperties, an int32 count, before its subclasses' part
     (ActorComponent.cpp Serialize, FFortniteReleaseBranchCustomObjectVersion 4): each of RogueCore's component templates
-    with all-default properties ends in exactly the GUID bool and that count. A USceneComponent whose own tags set
-    bComputeBoundsOnceForGame then reads a bool, and Bounds after a true one. Telling a component apart takes UeApi's
+    with all-default properties ends in exactly the GUID bool and that count. A USceneComponent whose
+    bComputeBoundsOnceForGame is true then reads a bool, and Bounds after a true one: its own tag says, else its
+    archetype's (_bounds_once). Telling a component apart takes UeApi's
     class chain (--ueapi); without it a 5.x export is skipped."""
     from invariant_rules import class_tail
     t = raw_tables(pkg)
@@ -823,10 +852,9 @@ def payload_exact(pkg):
             chain = set(class_tail.native_chain(_native_class(pkg, t, e['cls'], path=True)))
             if '/Script/Engine.ActorComponent' in chain: end += 4
             # USceneComponent with bComputeBoundsOnceForGame set reads bIsCooked, then Bounds (FBoxSphereBounds, 7 doubles)
-            # if that is true (SceneComponent.cpp Serialize, SerializeSceneComponentStaticBounds). Only the export's own
-            # tag is seen: an archetype that sets it is not followed.
-            if '/Script/Engine.SceneComponent' in chain and any(
-                    tg['name'] == 'bComputeBoundsOnceForGame' and tg.get('bool') for tg in pkg.tags(k)):
+            # if that is true (SceneComponent.cpp 3922, SerializeSceneComponentStaticBounds): the object's value after its
+            # tags load, so its archetype's where its own tags leave it (_bounds_once).
+            if '/Script/Engine.SceneComponent' in chain and _bounds_once(pkg, k):
                 cooked = struct.unpack_from('<i', b, end)[0] if end + 4 <= len(b) else 0
                 end += 4 + (56 if cooked else 0)
         if native == 'UserDefinedEnum':

@@ -57,10 +57,11 @@ def enum_tag(pkg, i, name):
 
 def struct_elements(pkg, i, t):
     """The element TagLists of an ArrayProperty of StructProperty tag t on export i: after the count, the array's one
-    inner FPropertyTag (name, type, size, index, struct name, struct guid, has-guid), then each element's tags."""
+    inner FPropertyTag (name, type, size, index, struct name, struct guid, has-guid), then each element's tags. 5.6
+    writes no inner tag (PropertyArray.cpp 660): on a 5.x package the elements follow the count."""
     at = t['at']
     n = i32(pkg.blob(i), at)
-    pos = at + 4 + 8 + 8 + 4 + 4 + 8 + 16 + 1
+    pos = at + 4 if getattr(pkg, 'ue5', False) else at + 4 + 8 + 8 + 4 + 4 + 8 + 16 + 1
     out = []
     for _ in range(n):
         tl = pkg.tags(i, pos)

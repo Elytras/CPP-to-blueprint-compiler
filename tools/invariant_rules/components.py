@@ -41,10 +41,13 @@ def tags_at(pkg, i, start=0):
 
 def struct_elements(pkg, i, t):
     """The elements of an ArrayProperty of StructProperty, each as {name: tag}: after the count comes one inner tag
-    header (name, type, size, index, struct name, struct guid, HasPropertyGuid [+ guid]), then the elements."""
+    header (name, type, size, index, struct name, struct guid, HasPropertyGuid [+ guid]), then the elements. 5.6 writes
+    no inner tag (PropertyArray.cpp 660): on a 5.x package the elements follow the count."""
     b, n = pkg.blob(i), _i32(t['value'])
-    off = t['at'] + 4 + 8 + 8 + 4 + 4 + 8 + 16
-    off += 1 + (16 if b[off] else 0)
+    if getattr(pkg, 'ue5', False): off = t['at'] + 4
+    else:
+        off = t['at'] + 4 + 8 + 8 + 4 + 4 + 8 + 16
+        off += 1 + (16 if b[off] else 0)
     out = []
     for _ in range(n):
         tl = pkg.tags(i, off)
