@@ -19005,6 +19005,100 @@ def foreign_game_namespace():
 foreign_game_namespace()
 
 
+def api_headers():
+    """`--headers` writes the mod's public declarations for a mod that builds against it without its source: typed
+    enums, structs with their UE names and defaults, dispatchers, public members only. A user compiled against those
+    headers alone imports every type from the producer's packages, by the producer's own names, and cooks none."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for d in ('HdrLib', 'User', 'Api/Game'): os.makedirs(os.path.join(tmp, d))
+        head = '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\n'
+        lib = head + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/HdrLib");
+namespace Core::Logs {
+enum class ELevel : uint8 { Debug, Info, Warn };
+struct FEntry { ELevel Level = ELevel::Info; FString Message; int32 Count = 3; };
+static constexpr const char* FEntry__UeName = "Entry";
+class ISink { public: UE_INTERFACE; void Write(FEntry Entry); };
+}
+using namespace Core::Logs;
+namespace Api {
+class HdrApi : public UBlueprintFunctionLibrary {
+public:
+    UE_PURE static int32 Twice(int32 N) { return N * Hidden(); }
+    static void Log(UObject* WorldContextObject, ELevel Level, FString Message) {
+        UKismetSystemLibrary::PrintString(WorldContextObject, Message, true, true, FLinearColor(1, 1, 1, 1), 2.0f); }
+    static ELevel LevelOf(FEntry Entry) { return Entry.Level; }
+private:
+    static int32 Hidden() { return 2; }
+};
+class OrderBase : public AActor, public ISink {
+public:
+    int32 Order = 3;
+    bool Ready = true;
+    UE_DISPATCHER(OnLogged, FEntry Entry, int32 Count);
+    void Write(FEntry Entry) { OnLogged.Broadcast(Entry, Order + Secret); }
+    int32 GetOrder() { return Order; }
+    FName GetName() { return "Base"; }
+private:
+    int32 Secret = 1;
+};
+}
+'''
+        user = head + '''#include "../Api/Game/UHdrApi.h"
+#include "../Api/Game/AOrderBase.h"
+#include "../Api/Game/FEntry.h"
+UE_MOD_PACKAGE("/Game/_ElytrasMods/User");
+class AUser : public AOrderBase {
+public:
+    int32 Heard = 0;
+    void OnHeard(FEntry Entry, int32 Count) { Heard = Count + int32(Entry.Level); }
+    int32 Use() {
+        UHdrApi::Log(this, ELevel::Warn, "typed");
+        FEntry E = {};
+        E.Count = UHdrApi::Twice(Order);
+        OnLogged.Add(this, &AUser::OnHeard);
+        Write(E);
+        return GetOrder() + (Ready ? 1 : 0) + int32(UHdrApi::LevelOf(E)) + (GetName() == "Base" ? 1 : 0);
+    }
+};
+'''
+        for rel, text in (('HdrLib/HdrLib.cpp', lib), ('User/User.cpp', user)):
+            with open(os.path.join(tmp, rel), 'w', encoding='utf-8') as f: f.write(text)
+        api = os.path.join(tmp, 'Api', 'Game')
+        out = os.path.join(tmp, 'outLib', 'FSD', 'Content', '_ElytrasMods', 'HdrLib')
+        os.makedirs(out)
+        proc = assetgen_compile([os.path.join(tmp, 'HdrLib', 'HdrLib.cpp'), UEAPI, out, '--headers', api])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        hdr = {os.path.basename(p): open(p, encoding='utf-8-sig').read() for p in glob.glob(os.path.join(api, '*.h'))}
+        assert {'UHdrApi.h', 'AOrderBase.h', 'FEntry.h', 'ELevel.h', 'ISink.h', 'HdrApi_C.h', 'OrderBase_C.h'} <= set(hdr), sorted(hdr)
+        # The first line names the type and its package (emmapi_export.py selects the public ones by it):
+        assert re.search(r'^class Api::HdrApi at /Game/_ElytrasMods/HdrLib/Api/HdrApi,', hdr['UHdrApi.h'], re.M), hdr['UHdrApi.h']
+        assert re.search(r'static void Log\(UObject \* WorldContextObject, ::Core::Logs::ELevel Level, FString Message\)',
+                         hdr['UHdrApi.h']) and 'Hidden' not in hdr['UHdrApi.h'], hdr['UHdrApi.h']
+        assert 'int32 Order' in hdr['AOrderBase.h'] and 'bool Ready' in hdr['AOrderBase.h'], hdr['AOrderBase.h']
+        assert 'UE_DISPATCHER(OnLogged' in hdr['AOrderBase.h'] and 'Secret' not in hdr['AOrderBase.h'], hdr['AOrderBase.h']
+        assert 'FEntry__UeName = "Entry"' in hdr['FEntry.h'] and 'Count = 3' in hdr['FEntry.h'], hdr['FEntry.h']
+        # The headers name UeApi's modules from the folder above them, as in an API checkout; here, forwarders.
+        for name in {n for t in hdr.values() for n in re.findall(r'#include "\.\./(\w+\.h)"', t)}:
+            with open(os.path.join(tmp, 'Api', name), 'w') as f: f.write('#include "%s/%s"\n' % (os.path.abspath(UEAPI).replace(os.sep, '/'), name))
+        uout = os.path.join(tmp, 'outUser', 'FSD', 'Content', '_ElytrasMods', 'User')
+        os.makedirs(uout)
+        proc = assetgen_compile([os.path.join(tmp, 'User', 'User.cpp'), UEAPI, uout])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        cooked = sorted(os.path.relpath(p, uout) for p in glob.glob(os.path.join(uout, '**', '*.uasset'), recursive=True))
+        assert cooked == ['AUser.uasset'], cooked
+        _, _, _, names, imports, _ = dumpexp.load(os.path.join(uout, 'AUser'))
+        imports = {str(i) for i in imports}
+        for package in ('Api/HdrApi', 'Api/OrderBase', 'Core/Logs/Entry'):
+            assert "Package'/Game/_ElytrasMods/HdrLib/%s'" % package in imports, (package, sorted(imports))
+        base = set(dumpexp.load(os.path.join(out, 'Api', 'OrderBase'))[3])
+        assert {'Order', 'Ready', 'OnLogged'} <= set(names) & base, sorted(set(names) & base)
+    proves('sharing-a-class.headers')
+    print('ok  --headers: a mod built against the headers alone imports the producer\'s types by their own names')
+
+
+api_headers()
+
+
 PREFETCH.finish()
 print('ok  %d known gaps, each a failing test of something AssetGen does not do yet' % len(GAPS))
 assert not FIXED, 'these pass now, move them in with the others: ' + ', '.join(FIXED)

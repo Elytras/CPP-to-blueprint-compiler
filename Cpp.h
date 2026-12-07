@@ -5,10 +5,11 @@
 namespace Uasset
 {
 /* One .uasset/.uexp per class in OutDir; with ApiDir, also each class's editor-side stub (Uncooked.h). GameDir is the
-   folder /Game is in, in the extracted game pak: where UE_ASSET_EDIT and UE_PATCH read the packages they edit. */
+   folder /Game is in, in the extracted game pak: where UE_ASSET_EDIT and UE_PATCH read the packages they edit. With
+   HeaderDir, also a C++ header of each type the mod cooks, for other mods to build against (FCompiler::WriteHeaders). */
 bool CompileToAssets(const std::string& SourcePath, const std::string& IncludeDir,
                      const std::string& OutDir, const std::optional<std::string>& ApiDir, const std::string& GameDir,
-                     std::string* Err);
+                     std::string* Err, const std::string& HeaderDir = std::string());
 
 /* assetgen astcheck: proves on one AST dump that the filter in front of the compile's parser changes nothing. The
    filter's output must not depend on where the dump is cut, and must parse to the same tree as the dump itself. The

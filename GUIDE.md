@@ -1243,7 +1243,7 @@ runs `assetgen compile` once per source, and you run that by hand to look at wha
 ### assetgen
 
 ```
-assetgen compile <source.cpp> <include-dir> <out-dir> [--api <api-dir>] [--game <folder /Game is in>]
+assetgen compile <source.cpp> <include-dir> <out-dir> [--api <api-dir>] [--headers <dir>] [--game <folder /Game is in>]
 assetgen registry <out AssetRegistry.bin> <AssetRegistry.bin>...
 assetgen verify <out-dir> <reference-dir>
 assetgen roundtrip <dir>
@@ -1264,6 +1264,7 @@ building a mod.
 | `<include-dir>`               | The SDK's `UeApi` folder. It must hold `Conv.json`, `Ops.json`, `Types.json` and `Events.json`; otherwise the compile stops with `missing or invalid <dir>/<file> (run genueapi.py)`. Its `Version.json` must name a genueapi this compiler can use; a folder an older one wrote, or one without the file, stops the compile before clang runs, with `<dir> was written by an older genueapi (...) - regenerate it with AssetGen/tools/genueapi.py`. A folder with none of the three (no UeApi at all, or a path that does not exist) stops it with `missing or invalid <dir>/Conv.json (run genueapi.py)`. |
 | `<out-dir>`                   | Where the mod's own packages go. The compiler creates it, and the folder of every package it writes, when missing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `--api <api-dir>`             | Optional, after the out dir. Also writes an editor stub for each class, interface, struct and enum into this folder (see [Editor API stubs](#editor-api-stubs)). It is an output folder for the editor, not the SDK folder. It must already exist: without it a class gets no stub and prints `<Class> -> no API asset: cannot write .uasset`, and a struct or enum fails the compile.                                                                                                                                                                                                                      |
+| `--headers <dir>`             | Optional, after the out dir. Also writes a C++ header for each class, interface, struct and enum the mod defines, for a mod that builds against it without its source (see [REFERENCE](REFERENCE.md#sharing-a-class.headers)). Put the folder beside a UeApi's headers, as an API checkout's `UeApi/Game` is. |
 | `--game <folder /Game is in>` | Optional, after the out dir. The `Content` folder of the extracted game pak, which `UE_ASSET_EDIT`, `UE_ASSET_EDITS` and `UE_PATCH` read the game's packages from, and a game asset's values read when the mod is built. Without it, an edit or such a read is refused.                                                                                                                                                                                                                                                                                                                                     |
 
 **Parsing.** AssetGen runs `clang++` from `PATH` with `-std=c++20 -fsyntax-only` and reads the syntax tree that clang
@@ -1420,7 +1421,8 @@ api_dir:
 1. **Compile.** Mods are taken in `mods.yaml` order, except that the mods a mod `needs` go first. For each mod that is
    out of date (see below), bpbuild deletes `build/<name>/FSD/Content` and `build/<name>/FSD/AssetRegistry.bin`, then
    runs `assetgen compile <source> <UeApi dir> build/<name>/FSD/Content/<package path>` for each `.cpp`, adding
-   `--api <first api dir>/<package path>` when `generate_api` is set and `--game <game_content>` when that is. No compile reads another mod's output, so up to
+   `--api <first api dir>/<package path>` and `--headers build/<name>/headers` when `generate_api` is set and
+   `--game <game_content>` when that is. No compile reads another mod's output, so up to
    `BPBUILD_JOBS` of them run at once. Each mod's output is still printed whole, in this order. A failed compile prints
    `<name> FAILED`, and the build moves on.
 2. **Pack.** Every mod's assets exist by now, so an `embed` mod can copy in its dependencies' assets. Each mod whose pak
