@@ -68,7 +68,7 @@ class Tag5Tests(unittest.TestCase):
 
 class AutoRtfmTests(unittest.TestCase):
     """uasset.W5 decodes 5.6's AutoRTFM tokens (ScriptSerialization.h 648-665) and EX_BitFieldConst exactly, on disk and in
-    memory. No shipped RogueCore script holds AutoRTFM (`uasset.py ops`, DESIGN.md S40), so the bytes are hand-made."""
+    memory. No shipped RogueCore script holds AutoRTFM (`uasset.py ops`), so the bytes are hand-made."""
     def test_transaction_walks_to_its_stop_token(self):
         nm = ['None', 'bFlag']
         prop = struct.pack('<i', 1) + n(nm, 'bFlag') + struct.pack('<i', 0)       # an FFieldPath: one segment, no owner

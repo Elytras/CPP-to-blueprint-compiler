@@ -1,5 +1,5 @@
-"""S40: runscript.py and runvm.py run UE 5.6 packages, so they are RogueCore's offline oracle as they are DRG's
-(docs/manual/queue.md 144). The four RC mods (BpMods/RC: HelloRc, MathRc, FloatRefRc, TagsRc) are compiled against
+"""S40: runscript.py and runvm.py run UE 5.6 packages, so they are RogueCore's offline oracle as they are DRG's.
+The four RC mods (BpMods/RC: HelloRc, MathRc, FloatRefRc, TagsRc) are compiled against
 RC's UeApi (RC_UEAPI, a folder named UeApi made by genueapi on the RC dump) with the assetgen in ASSETGEN_EXE, then
 every case RC ran in game (tools/rcq-jobs/cases-rc.json and the invokes of 35-bpcheck-paks.json; RC printed these
 numbers on 2026-11-12, rcq 37) must come out of both runners. Skipped where assetgen or the UeApi is missing; the
