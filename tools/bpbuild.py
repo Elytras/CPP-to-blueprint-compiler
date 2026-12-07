@@ -814,7 +814,9 @@ def main():
                          for root in api_roots(mod, config, bp)]
                         if mod.get("generate_api") else [])
         api_content = api_contents[0] if api_contents else None
-        api_missing = any(not staged_assets(d) for d in api_contents)
+        # Its C++ headers too, for a mod that builds against it without its source (emmapi_export.py ships EMM's).
+        headers_dir = os.path.join(bp, "build", name, "headers") if mod.get("generate_api") else None
+        api_missing = any(not staged_assets(d) for d in api_contents) or bool(headers_dir and not os.path.isdir(headers_dir))
 
         # An edit's output is the game's package, edited: it is stale when the game's copy is newer (a re-extract
         # after a game update), or an edit of the old package would ship over the new one.
@@ -869,6 +871,9 @@ def main():
             cmd = [assetgen, "compile", unit, ue_api, stage_content]
             if api_content:
                 cmd += ["--api", api_content]
+            if headers_dir:
+                shutil.rmtree(headers_dir, ignore_errors=True)     # written whole: a type gone takes its header along
+                cmd += ["--headers", headers_dir]
             if game:
                 cmd += ["--game", game]
             job = pool.submit(run_compile, cmd)

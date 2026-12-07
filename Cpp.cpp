@@ -2149,6 +2149,7 @@ public:
     bool Run(const std::string& SourcePath, const std::string& IncludeDir,
              const std::string& OutDir, const std::optional<std::string>& InApiDir, std::string* Err);
     std::string GameDir;        // `--game`: the folder /Game is in, in the extracted game pak - what an edit reads
+    std::string HeaderDir;      // `--headers`: where WriteHeaders puts the mod's public declarations, for other mods
 
 private:
     bool Collect(std::string* Err);
@@ -2989,6 +2990,12 @@ private:
     void ApplyConv(const FConv& C, FBlueprintClass& BP, FArgIR& Arg);
     std::string ModPackage;
     std::optional<std::string> ApiDir;      // `--api`: where the uncooked editor-side stubs go
+    struct FHeaderUses { std::set<std::string> Mod, Modules, Foreign; std::map<std::string, std::string> Classes; };
+    std::set<std::string> ScopedEnums;      // the `enum class` ones of EnumDecls, by qualified name
+    bool WriteHeaders(std::string* Err) const;
+    std::string OwnTypeOf(const std::string& Written, const std::string& Ns) const;
+    std::string HeaderType(const std::string& Type, const std::string& Ns, FHeaderUses& Uses) const;
+    std::string HeaderLiteral(const Json& E, const std::string& Ns, FHeaderUses& Uses) const;
     std::string SourceDir;      // the compiled .cpp's folder: what __EmbedFile__ resolves a relative path against
     std::string SourceFile;     // the compiled .cpp itself, absolute: FinalAsSites follows its includes
     /* The UeApi folder when genueapi wrote it without --game (Version.json "game": false), else empty: it then lists
@@ -3689,6 +3696,7 @@ bool FCompiler::Collect(std::string* Err)
                                     : Under == "int" || Under == "int32" ? "int32"
                                     : Under == "long long" || Under == "int64" ? "int64" : Under;
             EnumUnderlying[Ns + N.value("name", std::string())] = Canon;
+            if (N.contains("scopedEnumTag")) ScopedEnums.insert(Ns + N.value("name", std::string()));
             /* No fixed type (a mod's own `enum { kMax = 1000 };`): C++ makes it int, or wider if a value needs it. */
             bool bWide = false;
             for (const auto& En : Mine) bWide |= En.second < INT32_MIN || En.second > INT32_MAX;
@@ -27755,6 +27763,407 @@ bool FCompiler::LoadTables(const std::string& IncludeDir, std::string* Err)
     return true;
 }
 
+/* The qualified name of the type this mod cooks that Written names from inside namespace Ns, or empty for any other
+   (an engine or game type, another mod's, a template). First C++'s own lookup, the innermost namespace first, then the
+   compiler's (a leaf one record has, as a `using namespace` reaches it), then the one own type whose name ends in it. */
+std::string FCompiler::OwnTypeOf(const std::string& Written, const std::string& Ns) const
+{
+    auto Own = [&](const std::string& Q) {
+        if (ModEnums.count(Q)) return true;
+        const auto R = Records.find(Q);
+        return R != Records.end() && R->second.IsGenerated() && R->second.AssetOf.empty();
+    };
+    for (std::string Scope = Ns;;)
+    {
+        if (const std::string Q = Scope.empty() ? Written : Scope + "::" + Written; Own(Q)) return Q;
+        if (Scope.empty()) break;
+        const size_t At = Scope.rfind("::");
+        Scope = At == std::string::npos ? std::string() : Scope.substr(0, At);
+    }
+    if (const FRecord* R = Find(Written)) return Own(R->CppName) ? R->CppName : std::string();
+    if (const auto E = Enums.find(Written); E != Enums.end())
+    {
+        for (const auto& Entry : ModEnums)
+            if (const auto Mine = Enums.find(Entry.first); Mine != Enums.end() && Mine->second.Package == E->second.Package)
+                return Entry.first;
+        return std::string();
+    }
+    if (Structs.count(Written)) return std::string();
+    std::string Found;
+    auto Match = [&](const std::string& Q) {
+        if (Q.size() > Written.size() + 2 && Q.compare(Q.size() - Written.size() - 2, std::string::npos, "::" + Written) == 0 && Own(Q))
+            Found = Found.empty() ? Q : "\n";      // two: no answer
+    };
+    for (const auto& Entry : Records) Match(Entry.first);
+    for (const auto& Entry : ModEnums) Match(Entry.first);
+    return Found == "\n" ? std::string() : Found;
+}
+
+/* A type as clang spelled it in the mod's source, for a header outside the mod: each of the mod's own types by its
+   rooted name (the source reached them through its `using namespace`s, which the header has not), the rest as written.
+   Uses collects what the header needs: the mod's types, the UeApi module headers of the engine types, and any other
+   /Game type (a game Blueprint's, another mod's), which this writer has no header for. */
+std::string FCompiler::HeaderType(const std::string& T, const std::string& Ns, FHeaderUses& Uses) const
+{
+    static const std::set<std::string> Words = { "const", "volatile", "class", "struct", "enum", "typename", "unsigned",
+        "signed", "int", "char", "short", "long", "float", "double", "bool", "void", "auto" };
+    auto Ident = [](char C) { return std::isalnum(uint8(C)) || C == '_'; };
+    std::string Out;
+    for (size_t I = 0; I < T.size();)
+    {
+        if (!(std::isalpha(uint8(T[I])) || T[I] == '_') || (I > 0 && Ident(T[I - 1]))) { Out += T[I++]; continue; }
+        size_t E = I;
+        for (;;)
+        {
+            while (E < T.size() && Ident(T[E])) ++E;
+            if (E + 2 < T.size() && T.compare(E, 2, "::") == 0 && (std::isalpha(uint8(T[E + 2])) || T[E + 2] == '_')) E += 2;
+            else break;
+        }
+        const std::string C = T.substr(I, E - I);
+        I = E;
+        const bool bRooted = Out.size() >= 2 && Out.compare(Out.size() - 2, 2, "::") == 0;
+        if (Words.count(C)) { Out += C; continue; }
+        if (const std::string Q = OwnTypeOf(C, Ns); !Q.empty())
+        {
+            if (bRooted) Out.resize(Out.size() - 2);
+            Out += "::" + Q;
+            Uses.Mod.insert(Q);
+            continue;
+        }
+        /* An engine class is pointed at, so declaring it is enough, as genueapi's headers do: its module header (FSD.h
+           for a game class) is the mod's to include. A struct or enum, held by value, needs its module's. */
+        std::string Package;
+        const FRecord* R = Find(C);
+        if (R) Package = R->UePackage;
+        else if (const auto S = Structs.find(C); S != Structs.end()) Package = S->second.Package;
+        else if (const auto En = Enums.find(C); En != Enums.end()) Package = En->second.Package;
+        if (Package.compare(0, 8, "/Script/") == 0 && R && !R->bIsStruct && !Structs.count(C)) Uses.Classes[C] = Package.substr(8);
+        else if (Package.compare(0, 8, "/Script/") == 0) Uses.Modules.insert(Package.substr(8));
+        else if (!Package.empty()) Uses.Foreign.insert(C);
+        Out += C;
+    }
+    return Out;
+}
+
+/* An initializer as source, when it is a literal under the conversions clang wraps it in: a number, a bool, a string,
+   an enumerator, a negated number. Empty for anything else, which a header cannot copy without the code around it. */
+std::string FCompiler::HeaderLiteral(const Json& E0, const std::string& Ns, FHeaderUses& Uses) const
+{
+    const Json* E = &E0;
+    for (;;)
+    {
+        const std::string K = Kind(*E);
+        if ((K == "ImplicitCastExpr" || K == "ExprWithCleanups" || K == "MaterializeTemporaryExpr" || K == "CXXBindTemporaryExpr"
+             || K == "ParenExpr" || K == "CXXFunctionalCastExpr" || K == "ConstantExpr" || K == "CXXConstructExpr"
+             || K == "CStyleCastExpr") && First(*E) && !Nth(*E, 1))
+            E = First(*E);
+        else break;
+    }
+    const std::string K = Kind(*E);
+    if (K == "IntegerLiteral" || K == "StringLiteral") return E->value("value", std::string());
+    if (K == "CXXBoolLiteralExpr") return E->value("value", false) ? "true" : "false";
+    if (K == "FloatingLiteral")
+    {
+        std::string V = E->value("value", std::string());
+        if (V.find_first_of(".eE") == std::string::npos) V += ".0";
+        return TypeOf(*E) == "float" ? V + "f" : V;
+    }
+    if (K == "UnaryOperator" && E->value("opcode", std::string()) == "-" && First(*E))
+    {
+        const std::string V = HeaderLiteral(*First(*E), Ns, Uses);
+        return V.empty() ? V : "-" + V;
+    }
+    if (K == "DeclRefExpr" && E->contains("referencedDecl") && Kind((*E)["referencedDecl"]) == "EnumConstantDecl")
+        return HeaderType(StripTypeKeywords(TypeOf((*E)["referencedDecl"])), Ns, Uses) + "::" + Name((*E)["referencedDecl"]);
+    return std::string();
+}
+
+/*
+`assetgen compile ... --headers <dir>`: the mod's public declarations, for a mod that builds against it without its
+source (an API's exported headers: EMM-API). One header per type this compile cooked, a class, interface, struct or
+enum, in the mod's own namespaces and spellings as clang read them: no dump's FName pool respells a member, a static's
+enum parameter stays its enum, and a struct whose name another package shares is still written. Each says whose it is
+(UE_CLASS_IN, UE_STRUCT_IN, UE_ENUM_IN with this UE_MOD_PACKAGE), so a mod that includes it imports the type and never
+cooks it. Declarations only: no body, no private member, no inline method (it is expanded where called, no function of
+the class), no function a parent declares already. A header includes the headers of this mod's types it needs whole (a
+base, a struct or enum anywhere in it) and declares those it only points at; it names UeApi's module headers from a
+folder beside them (`../Engine.h`), as genueapi's Game/ headers do. A global alias gives each type the name UeApi
+spells a game Blueprint's by (UEmmApi, AActorBase: REFERENCE.md#blueprint-classes.game-blueprint-names) and, for a
+class, its cooked `<Name>_C` (with a `<Name>_C.h` that includes it), where no other type has that name.
+*/
+bool FCompiler::WriteHeaders(std::string* Err) const
+{
+    /* First the types and the names a mod spells them by. A U class is an A one when an engine Actor is above it. */
+    struct FType { const FRecord* R = nullptr; std::string Public, File; char Prefix = 'U'; };
+    std::map<std::string, FType> Types;
+    auto Prefixed = [](char P, const std::string& N) {
+        return N.size() > 1 && N[0] == P && std::isupper(uint8(N[1])) ? N : std::string(1, P) + N;
+    };
+    for (const auto& Entry : Records)
+    {
+        const FRecord& R = Entry.second;
+        if (!R.IsGenerated() || !R.AssetOf.empty()) continue;
+        char P = R.bIsStruct ? 'F' : R.bIsInterface ? 'I' : 'U';
+        if (P == 'U')
+            for (const FRecord* A = &R; A; A = A->Base.empty() ? nullptr : Find(A->Base))
+                if (A->UePackage == "/Script/Engine" && A->UeName == "Actor") { P = 'A'; break; }
+        Types[Entry.first] = { &R, Prefixed(P, LeafOf(Entry.first)), std::string(), P };
+    }
+    for (const auto& Entry : ModEnums) Types[Entry.first] = { nullptr, Prefixed('E', LeafOf(Entry.first)), std::string(), 'E' };
+    std::map<std::string, int32> Named, Leaves;
+    for (const auto& [Q, T] : Types) { ++Named[T.Public]; ++Leaves[LeafOf(Q)]; }
+    for (auto& [Q, T] : Types) T.File = Named[T.Public] == 1 ? T.Public : Flatten(Q);
+    /* A global alias where the name is this type's alone: no other type here has it, nor any engine or game type. */
+    auto Free = [&](const std::string& Alias, const std::string& Q) {
+        if (Alias == Q) return false;
+        if (const FRecord* R = Find(Alias); R && R->CppName != Q) return false;
+        const auto Mine = Enums.find(Q);
+        if (const auto S = Structs.find(Alias); S != Structs.end() && (!Records.count(Q) || S->second.Package != PackageOf(Records.at(Q))))
+            return false;
+        if (const auto E = Enums.find(Alias); E != Enums.end() && (Mine == Enums.end() || E->second.Package != Mine->second.Package))
+            return false;
+        return true;
+    };
+    auto Comment = [](const std::string& Text, const std::string& Indent) {     // wrapped at 120 columns
+        std::string Out, Line;
+        std::istringstream Words(Text);
+        for (std::string W; Words >> W;)
+        {
+            if (!Line.empty() && Indent.size() + 3 + Line.size() + 1 + W.size() > 120) { Out += Indent + "// " + Line + "\n"; Line.clear(); }
+            Line += (Line.empty() ? "" : " ") + W;
+        }
+        return Line.empty() ? Out : Out + Indent + "// " + Line + "\n";
+    };
+    auto Literal = [](const std::string& S) {
+        std::string Out = "\"";
+        for (char C : S) Out += C == '"' || C == '\\' ? std::string("\\") + C : std::string(1, C);
+        return Out + "\"";
+    };
+    static const std::pair<const char*, const char*> AttrMarks[] = {
+        { "PureAttr", "UE_PURE" }, { "HotAttr", "UE_SERVER" }, { "ColdAttr", "UE_CLIENT" }, { "FlattenAttr", "UE_MULTICAST" },
+        { "NoDebugAttr", "UE_RELIABLE" }, { "NoStackProtectorAttr", "UE_AUTHORITY_ONLY" },
+        { "NoInstrumentFunctionAttr", "UE_COSMETIC" }, { "LeafAttr", "UE_PROTECTED" }, { "MinSizeAttr", "UE_PRIVATE" },
+        { "NoSplitStackAttr", "UE_BLUEPRINT_PURE" }, { "ReturnsTwiceAttr", "UE_BLUEPRINT_CALLABLE" } };
+    std::string Owner = ModPackage;
+    while (!Owner.empty() && Owner.back() == '/') Owner.pop_back();
+
+    std::error_code Ec;
+    std::filesystem::create_directories(HeaderDir, Ec);
+    std::vector<std::string> Notes;
+    std::set<std::string> Foreign;      // the /Game types the headers name that are not this mod's
+    int32 Written = 0;
+    auto Save = [&](const std::string& File, const std::string& Text) {
+        std::ofstream F(std::filesystem::path(HeaderDir) / (File + ".h"), std::ios::binary);
+        F << "\xEF\xBB\xBF" << Text;      // UTF-8 with a BOM, as UeApi's headers and the repos that ship these are
+        if (!F) { *Err = "cannot write " + (std::filesystem::path(HeaderDir) / (File + ".h")).string(); return false; }
+        ++Written;
+        return true;
+    };
+    for (const auto& [Q, T] : Types)
+    {
+        const size_t Colon = Q.rfind("::");
+        const std::string Ns = Colon == std::string::npos ? std::string() : Q.substr(0, Colon), Leaf = LeafOf(Q);
+        FHeaderUses Uses;
+        std::set<std::string> Whole;        // the mod's types this one needs complete: its bases
+        std::string Body, What;
+        if (T.Prefix == 'E')
+        {
+            What = "enum";
+            const auto& Entries = ModEnums.at(Q);
+            const auto Info = Enums.find(Q);
+            Body += std::string(ScopedEnums.count(Q) ? "enum class " : "enum ") + Leaf + " : "
+                  + (Info != Enums.end() && !Info->second.Underlying.empty() ? Info->second.Underlying : std::string("uint8")) + "\n{\n";
+            for (const auto& [Cpp, Value] : Entries) Body += "    " + Cpp + " = " + std::to_string(Value) + ",\n";
+            Body += "};\nUE_ENUM_IN(" + Leaf + ", " + Literal(Owner) + ");\n";
+            if (const auto U = EnumUeNames.find(Q); U != EnumUeNames.end())
+            {
+                std::string List;
+                for (const auto& [Cpp, Value] : Entries)
+                    if (const auto N = U->second.find(Cpp); N != U->second.end())
+                    {
+                        List += (List.empty() ? "" : "|") + Cpp + "=" + N->second;
+                        if (const auto D = EnumUeDisplay.find(Q); D != EnumUeDisplay.end() && D->second.count(Cpp))
+                            List += "=" + D->second.at(Cpp);
+                    }
+                Body += "static constexpr const char* " + Leaf + "__UeEnumNames = " + Literal(List) + ";\n";
+            }
+        }
+        else
+        {
+            const FRecord& R = *T.R;
+            What = R.bIsStruct ? "struct" : R.bIsInterface ? "interface" : "class";
+            std::string Bases;
+            std::vector<std::string> BaseNames = R.Base.empty() ? std::vector<std::string>() : std::vector<std::string>{ R.Base };
+            BaseNames.insert(BaseNames.end(), R.Interfaces.begin(), R.Interfaces.end());
+            for (const std::string& B : BaseNames)
+            {
+                FHeaderUses Of;
+                Bases += (Bases.empty() ? " : public " : ", public ") + HeaderType(B, Ns, Of);
+                Whole.insert(Of.Mod.begin(), Of.Mod.end());
+                Uses.Mod.insert(Of.Mod.begin(), Of.Mod.end());
+                Uses.Modules.insert(Of.Modules.begin(), Of.Modules.end());
+                for (const auto& Class : Of.Classes) Uses.Modules.insert(Class.second);      // a base is needed whole
+                Uses.Foreign.insert(Of.Foreign.begin(), Of.Foreign.end());
+            }
+            if (!R.Doc.empty()) Body += Comment(R.Doc, "");
+            Body += std::string(R.bIsStruct ? "struct " : "class ") + Leaf + Bases + "\n{\npublic:\n";
+            /* Whose it is. A path its namespaces do not give (a hand-written UE_CLASS) is said as written. UE_INTERFACE
+               declares StaticClass() as UE_CLASS_IN does, so an interface carries UE_CLASS_IN's constant alone. */
+            const bool bNatural = PackageOf(R) == PathIn(Owner, Q) && ClassOf(R) == Leaf + "_C";
+            if (R.bIsStruct) Body += "    UE_STRUCT_IN(" + Literal(Owner) + ");\n";
+            else if (R.bIsInterface)
+                Body += "    UE_INTERFACE;\n" + std::string(bNatural ? "    static constexpr const char *UeClassInMeta = " + Literal(Owner)
+                                                                    : "    static constexpr const char *UeClassMeta = " + Literal(PackageOf(R) + ":" + ClassOf(R)))
+                      + ";\n";
+            else Body += bNatural ? "    UE_CLASS_IN(" + Literal(Owner) + ");\n"
+                                  : "    UE_CLASS(" + Literal(PackageOf(R)) + ", " + Literal(ClassOf(R)) + ");\n";
+            std::vector<std::string> Markers;
+            for (const Json* F : R.Fields)
+            {
+                const std::string N = Name(*F), Type = TypeOf(*F);
+                if (R.PrivateFields.count(N)) continue;
+                if (Type.compare(0, 24, "TMulticastInlineDelegate") == 0)     // a UE_DISPATCHER's: written as one
+                {
+                    const auto Sig = R.Methods.find(N + "__DelegateSignature");
+                    if (Sig == R.Methods.end()) continue;
+                    std::string Parms;
+                    for (size_t I = 0; const Json* P = ParmDeclAt(*Sig->second, I); ++I)
+                        Parms += ", " + HeaderType(TypeOf(*P), Ns, Uses) + " " + (Name(*P).empty() ? "Param" + std::to_string(I) : Name(*P));
+                    Body += "    UE_DISPATCHER(" + N + Parms + ");\n";
+                    continue;
+                }
+                /* A struct's member initializer is its default, which `{}` in a mod that imports it writes; a class's
+                   default is its cooked default object's, so a class's are left out. */
+                std::string Init;
+                if (R.bIsStruct && F->value("hasInClassInitializer", false) && First(*F))
+                {
+                    const Json& E = *First(*F);
+                    const bool bEmpty = (Kind(E) == "InitListExpr" || Kind(E) == "CXXConstructExpr") && !First(E);
+                    if (!bEmpty)
+                    {
+                        Init = HeaderLiteral(E, Ns, Uses);
+                        if (Init.empty())
+                            Notes.push_back(Q + "::" + N + ": its initializer is no literal and is left out of the header");
+                        else Init = " = " + Init;
+                    }
+                }
+                Body += "    " + HeaderType(Type, Ns, Uses) + " " + N + Init + ";\n";
+                if (R.bIsStruct) Markers.push_back(N + "__UeName = " + Literal(ModFieldNameOf(R, PackageOf(R), N)));
+                else if (const auto U = R.UeNames.find(N); U != R.UeNames.end()) Markers.push_back(N + "__UeName = " + Literal(U->second));
+                if (R.Components.count(N))
+                {
+                    std::string C = StripTypeKeywords(Type);
+                    while (!C.empty() && (C.back() == '*' || C.back() == ' ')) C.pop_back();
+                    Markers.push_back(N + "__UeComponent = " + Literal(HeaderType(C, Ns, Uses)));
+                }
+            }
+            for (const Json* M : R.AllMethods)
+            {
+                const std::string N = Name(*M);
+                if (const auto It = R.Methods.find(N); It == R.Methods.end() || It->second != M) continue;     // the UFunction of the name
+                if (N == "StaticClass" || N == "UeDefaults__" || N.find("__DelegateSignature") != std::string::npos
+                    || N.compare(0, 8, "operator") == 0 || R.Forwarders.count(N))
+                    continue;
+                const auto Access = R.MethodAccess.find(N);
+                if (Access != R.MethodAccess.end() && Access->second == FUNC_Private) continue;
+                if (!R.bIsInterface && (!CompilesMethod(R, N) || IsInlineMethod(R, N))) continue;
+                /* An override is its parent's function: one of a mod class above, a game Blueprint's, or an engine event
+                   (Events.json). An engine function that is no event (UObject::GetName) is only hidden by it. */
+                bool bInherited = false;
+                for (const FRecord* A = R.Base.empty() ? nullptr : Find(R.Base); A && !bInherited; A = A->Base.empty() ? nullptr : Find(A->Base))
+                    bInherited = A->Methods.count(N) && (!A->IsNative() || A->IsGameBlueprint()
+                                 || EventFlags.count(A->UePackage.substr(A->UePackage.rfind('/') + 1) + "." + A->UeName + "." + N));
+                if (bInherited) continue;
+                if (const auto D = R.Docs.find(N); D != R.Docs.end() && !D->second.first.empty()) Body += Comment(D->second.first, "    ");
+                std::vector<std::string> Parms;
+                for (size_t I = 0; const Json* P = ParmDeclAt(*M, I); ++I)
+                {
+                    std::string Parm = HeaderType(TypeOf(*P), Ns, Uses) + " " + (Name(*P).empty() ? "Param" + std::to_string(I) : Name(*P));
+                    if (P->contains("init") && First(*P))
+                    {
+                        const std::string V = HeaderLiteral(*First(*P), Ns, Uses);
+                        if (V.empty()) Notes.push_back(Q + "::" + N + ": the default of " + Name(*P) + " is no literal and is left out of the header");
+                        else Parm += " = " + V;
+                    }
+                    Parms.push_back(Parm);
+                }
+                if (const auto O = R.OutputParams.find(N); O != R.OutputParams.end())
+                    for (size_t I : O->second)
+                        if (I < Parms.size()) Body += "    UE_OUT(" + Name(*ParmDeclAt(*M, I)) + ");\n";
+                std::string Marks;
+                for (const auto& [Attr, Mark] : AttrMarks) if (HasAttr(*M, Attr)) Marks += std::string(Mark) + " ";
+                if (Access != R.MethodAccess.end() && Access->second == FUNC_Protected && !HasAttr(*M, "LeafAttr")) Marks += "UE_PROTECTED ";
+                const std::string FnType = TypeOf(*M);
+                std::string Ret = ReturnPartOf(FnType);
+                while (!Ret.empty() && Ret.back() == ' ') Ret.pop_back();
+                const bool bConst = FnType.size() > 6 && FnType.compare(FnType.size() - 6, 6, " const") == 0;
+                std::string Line = "    " + Marks + (IsStaticDecl(*M) ? "static " : "") + (M->value("virtual", false) ? "virtual " : "")
+                                 + HeaderType(Ret, Ns, Uses) + " " + N + "(";
+                for (size_t I = 0; I < Parms.size(); ++I) Line += (I ? ", " : "") + Parms[I];
+                Body += Line + ")" + (bConst ? " const" : "") + ";\n";
+                if (const auto U = R.UeNames.find(N); U != R.UeNames.end()) Markers.push_back(N + "__UeName = " + Literal(U->second));
+            }
+            if (!Markers.empty())
+            {
+                Body += "private:\n    struct UeMarkers\n    {\n";
+                for (const std::string& M : Markers) Body += "        static constexpr const char* " + M + ";\n";
+                Body += "    };\n";
+            }
+            Body += "};\n";
+        }
+        if (const auto U = TypeUeNames.find(Q); U != TypeUeNames.end())
+            Body += "static constexpr const char* " + Leaf + "__UeName = " + Literal(U->second) + ";\n";
+
+        const std::string Package = T.R ? PackageOf(*T.R) : Enums.count(Q) ? Enums.at(Q).Package : std::string();
+        std::string Text = "#pragma once\n/*\n" + What + " " + Q + " at " + Package + ", written by `assetgen compile --headers` from the source of the mod "
+                         + Owner + ", which cooks it. Do not edit.\nA mod that includes this header imports it from that mod.\n*/\n"
+                           "#include \"../UeMeta.h\"\n";
+        for (const std::string& M : Uses.Modules) Text += "#include \"../" + M + ".h\"\n";
+        std::string Forward;
+        for (const std::string& M : Uses.Mod)
+        {
+            if (M == Q) continue;
+            const FType& Of = Types.at(M);
+            if (Of.Prefix == 'E' || Of.Prefix == 'F' || Whole.count(M)) Text += "#include \"" + Of.File + ".h\"\n";
+            else
+            {
+                const size_t At = M.rfind("::");
+                const std::string Decl = "class " + LeafOf(M) + ";";
+                Forward += At == std::string::npos ? Decl + "\n" : "namespace " + M.substr(0, At) + " { " + Decl + " }\n";
+            }
+        }
+        for (const auto& [Class, Module] : Uses.Classes)
+            if (!Uses.Modules.count(Module))
+            {
+                const size_t At = Class.rfind("::");
+                Forward += At == std::string::npos ? "class " + Class + ";\n"
+                                                   : "namespace " + Class.substr(0, At) + " { class " + LeafOf(Class) + "; }\n";
+            }
+        Foreign.insert(Uses.Foreign.begin(), Uses.Foreign.end());
+        Text += Forward.empty() ? "" : "\n" + Forward;
+        Text += Ns.empty() ? "\n" + Body : "\nnamespace " + Ns + "\n{\n\n" + Body + "\n}   // namespace " + Ns + "\n";
+        std::string Aliases;
+        if (Named[T.Public] == 1 && Free(T.Public, Q)) Aliases += "using " + T.Public + " = ::" + Q + ";\n";
+        const bool bClassAlias = T.R && !T.R->bIsStruct && Leaves[Leaf] == 1 && Free(Leaf + "_C", Q);
+        if (bClassAlias) Aliases += "using " + Leaf + "_C = ::" + Q + ";\n";
+        if (!Aliases.empty()) Text += "\n" + Aliases;
+        if (!Save(T.File, Text)) return false;
+        if (bClassAlias && T.File != Leaf + "_C"
+            && !Save(Leaf + "_C", "#pragma once\n/* " + Leaf + "_C, the cooked class's spelling of " + T.Public
+                                  + ": written by `assetgen compile --headers`. Do not edit. */\n#include \"" + T.File + ".h\"\n"))
+            return false;
+    }
+    for (const std::string& N : Notes) printf("  warning: header: %s\n", N.c_str());
+    if (!Foreign.empty())
+    {
+        std::string List;
+        for (const std::string& F : Foreign) List += (List.empty() ? "" : ", ") + F;
+        printf("  %-14s    they name types of the game or another mod, whose headers a mod needs beside them: %s\n", "", List.c_str());
+    }
+    printf("  %-14s -> %s  (%d header%s)\n", "headers", HeaderDir.c_str(), Written, Written == 1 ? "" : "s");
+    return true;
+}
+
 bool FCompiler::Run(const std::string& SourcePath, const std::string& IncludeDir,
                     const std::string& OutDir, const std::optional<std::string>& InApiDir, std::string* Err)
 {
@@ -28242,6 +28651,7 @@ bool FCompiler::Run(const std::string& SourcePath, const std::string& IncludeDir
     { GAg.Mark("(nothing generated)"); *Err = "the source declares no UE_STRUCT, UE_ENUM, class deriving from a UE class, asset or edit"; return false; }
     if (!GenerateNestedWrappers(OutDir, Err)) return false;
     GAg.Mark("patches/deref/slots/globals/enums/assets/edits/wrappers");
+    if (!HeaderDir.empty() && !WriteHeaders(Err)) return false;
 
     /* A cooked package carries no registry data; without the bake the classes are invisible to it. A pak keeps its
        one registry beside its Content folder, FSD/AssetRegistry.bin, as the game's own pak and every editor-cooked
@@ -28281,11 +28691,12 @@ bool FCompiler::Run(const std::string& SourcePath, const std::string& IncludeDir
 
 bool CompileToAssets(const std::string& SourcePath, const std::string& IncludeDir,
                      const std::string& OutDir, const std::optional<std::string>& ApiDir, const std::string& GameDir,
-                     std::string* Err)
+                     std::string* Err, const std::string& HeaderDir)
 {
     /* Never freed: the process ends right after, and tearing the AST down node by node takes longer than exiting. */
     FCompiler* C = new FCompiler;
     C->GameDir = GameDir;
+    C->HeaderDir = HeaderDir;
     return C->Run(SourcePath, IncludeDir, OutDir, ApiDir, Err);
 }
 
