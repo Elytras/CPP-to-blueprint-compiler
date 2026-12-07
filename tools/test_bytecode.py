@@ -4975,6 +4975,38 @@ def api_stub_struct_types():
     print("ok  FMyStats: a UE_STRUCT's API stub types its members with its own imports")
 
 
+def api_stub_map_value():
+    """A class stub's map variable whose value is a struct is also a compiled property of the stub's generated class,
+    naming the struct: linking that property is what preloads the struct when the stub is opened before it. The
+    editor preloads a variable's own type (Single) unasked, so that one stays out of the class."""
+    import struct, tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, 'WrapApi.cpp')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/WrapApi");\n'
+                    'struct FWrap {\n  UE_STRUCT;\n  TArray<bool> Values;\n};\n'
+                    'class WrapApi : public AActor {\npublic:\n  TMap<FName, FWrap> Map;\n  FWrap Single;\n'
+                    '  int32 Plain;\n};\n')
+        for d in ('cooked', 'api'): os.makedirs(os.path.join(tmp, d))
+        proc = assetgen_compile([src, UEAPI, os.path.join(tmp, 'cooked'), '--api', os.path.join(tmp, 'api')])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        ua, ue, total, names, imports, exports = dumpexp.load(os.path.join(tmp, 'api', 'WrapApi'))
+    proves('methods-as-blueprint.generate-api-map-value')
+    e = next(x for x in exports if x['name'] == 'WrapApi_C')
+    blob = ue[e['off'] - total: e['off'] - total + e['size']]
+    # The tag terminator, a bool, SuperStruct and an empty Children, then ChildProperties: each an uncooked FProperty
+    # (type, name, flags, bHasMetaData, dim, size, flags, rep, notify, cond), a map's key and value fields after it.
+    head = 8 + 8 + 4 + 4 + 4 + 4 + 8 + 2 + 8 + 1
+    field = lambda p: (names[struct.unpack_from('<i', blob, p)[0]], names[struct.unpack_from('<i', blob, p + 8)[0]])
+    assert struct.unpack_from('<i', blob, 20)[0] == 1, 'only the map is compiled into the class'
+    assert field(24) == ('MapProperty', 'Map'), field(24)
+    assert field(24 + head)[0] == 'NameProperty', field(24 + head)
+    assert field(24 + 2 * head)[0] == 'StructProperty', field(24 + 2 * head)
+    value = struct.unpack_from('<i', blob, 24 + 3 * head)[0]
+    assert value < 0 and imports[-value - 1] == "UserDefinedStruct'FWrap'", (value, imports)
+    print('ok  WrapApi: a map variable with a struct value is a compiled property of the stub class, naming the struct')
+
+
 def api_stub_widget():
     """The editor API stubs of WidgetTree's widget classes, and of NsTest's namespaced ones: a user widget's stub is a
     Widget Blueprint holding its designer tree, and every stub sits in the folder its package names."""
@@ -7185,6 +7217,7 @@ engine_names()
 object_forwards()
 api_stub()
 api_stub_struct_types()
+api_stub_map_value()
 api_stub_interface()
 api_stub_widget()
 api_stub_library()

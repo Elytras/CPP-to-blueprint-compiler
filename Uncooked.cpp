@@ -539,6 +539,7 @@ bool FApiWriter::Write(const std::string& OutDir, std::string* Err)
         uint32 Guid[4] = { 0, 0, 0, 0 };
     };
     std::vector<FApiVar> Vars;
+    std::vector<FPropertyDef> Compiled;     // the generated class's ChildProperties, below
     for (const FPropertyDef& Prop : Class.Variables)
     {
         /* A designer widget is its own variable once the editor compiles the tree (bIsVariable, below). */
@@ -580,6 +581,16 @@ bool FApiWriter::Write(const std::string& OutDir, std::string* Err)
         Var.Default = DefaultString(Prop);
         if (auto Cat = Class.Categories.find(Prop.Name); Cat != Class.Categories.end()) Var.Category = Cat->second;
         MakeGuid(Class.AssetName + ".var." + Prop.Name, Var.Guid);
+        /* A map whose value names another asset (TMap<FName, FBoolArray>) also goes into the generated class as its
+           compiled property. Compile-on-load preloads a variable's PinSubCategoryObject (LinkExternalDependencies)
+           but never a map's value type, so a stub opened before that struct compiled against an empty, unloaded one
+           ("Struct ... is empty"). A compiled property preloads its struct when the class links, as an editor-saved
+           Blueprint's does. An import only: the class's own type is in this package. */
+        if (Var.Type.ValueType && Var.Type.ValueType->SubCategoryObject.V < 0)
+        {
+            FPropertyDef Kept = Prop;
+            if (RemapProperty(Kept)) Compiled.push_back(std::move(Kept));
+        }
         Vars.push_back(std::move(Var));
     }
 
@@ -611,8 +622,8 @@ bool FApiWriter::Write(const std::string& OutDir, std::string* Err)
         Next += G.ResultPins.size() > (G.bPure ? size_t(0) : size_t(1)) ? 3 : 2;
     }
     /* FAssetTypeActions_Blueprint::OpenAssetEditor warns "derives from an invalid class" on a null
-       GeneratedClass, so the stub carries an empty one (compile-on-load fills it from the graphs)
-       plus its CDO - the editor's deferred loading needs the CDO export to exist. */
+       GeneratedClass, so the stub carries one (compile-on-load fills it from the graphs), empty but
+       for the map properties above, plus its CDO - the editor's deferred loading needs the CDO export to exist. */
     const int32 ExClass = Next;
     const int32 ExCdo = Next + 1;
     auto FixSelf = [&](FPinType& T) {
@@ -860,7 +871,8 @@ bool FApiWriter::Write(const std::string& OutDir, std::string* Err)
 
         Ar.Idx(ImpParent);                          // SuperStruct
         Ar.I32(0);                                  // Children
-        Ar.I32(0);                                  // ChildProperties
+        Ar.I32(int32(Compiled.size()));             // ChildProperties
+        for (const FPropertyDef& M : Compiled) WriteProperty(Ar, M, /*bUncooked=*/true);
         Ar.I32(0);                                  // script bytecode size
         Ar.I32(0);                                  // script storage size
 
