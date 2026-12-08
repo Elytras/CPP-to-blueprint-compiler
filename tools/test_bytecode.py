@@ -17228,7 +17228,7 @@ def timeline_refusals():
 
 
 def timelines_game():
-    """TimelinesGame redefines BP_NewSandStorm_C's timeline pin functions, Fadin__UpdateFunc and Fadeout__FinishedFunc.
+    """TimelinesGame redefines BP_NewSandStorm_C's timeline pin functions, Fadin__UpdateFunc and Fadin__FinishedFunc.
     The game's TimelineTemplates name them, and CreateTimelineComponent binds each name on the actor (BindUFunction:
     FindFunction from the actor's class up), so what it reaches on the child is the child's function of that name: each
     is the parent's function's override (its super), takes no parameter, and runs its body. With --game the game's
@@ -17237,19 +17237,19 @@ def timelines_game():
     keeps_invariants(base)
     pkg = invariants.Package(base)
     sand = '/Game/Landscape/Biomes/Biomes_Ingame/SandblastedCorridors/BP_NewSandstorm.BP_NewSandStorm_C:'
-    for fn in ('Fadin__UpdateFunc', 'Fadeout__FinishedFunc'):
+    for fn in ('Fadin__UpdateFunc', 'Fadin__FinishedFunc'):
         i = next(k for k, e in enumerate(pkg.exports) if e['name'] == fn)
         proves('declaring-a-timeline.fadin-updatefunc')
         assert pkg.path(pkg.exports[i]['super']) == sand + fn, (fn, pkg.exports[i]['super'])
         assert not [q.name for q in pkg.struct(i).props if q.flags & 0x80], (fn, pkg.struct(i).props)    # CPF_Parm
     if GAME:
         game = timelines_of(os.path.join(GAME, 'Landscape', 'Biomes', 'Biomes_Ingame', 'SandblastedCorridors', 'BP_NewSandstorm'))
-        assert (game['Fadin']['UpdateFunctionName'], game['Fadeout']['FinishedFunctionName']) == (
-            'Fadin__UpdateFunc', 'Fadeout__FinishedFunc'), game
+        assert (game['Fadin']['UpdateFunctionName'], game['Fadin']['FinishedFunctionName']) == (
+            'Fadin__UpdateFunc', 'Fadin__FinishedFunc'), game
     vm = VM(base, {}, Updates=0, Ends=0, Seen=0.0)
     vm.self.vars['Fadin_ZeroToOne_D260EBF6476C34297BC10A928022C9AF'] = 0.5
     vm.call('Fadin__UpdateFunc')
-    vm.call('Fadeout__FinishedFunc')
+    vm.call('Fadin__FinishedFunc')
     proves('declaring-a-timeline.fadin-updatefunc')
     assert {k: vm.self.vars[k] for k in ('Updates', 'Ends', 'Seen')} == {'Updates': 1, 'Ends': 1, 'Seen': 0.5}, vm.self.vars
 
