@@ -121,6 +121,8 @@ class VM:
     frame, delegate binds, calls and sets on other objects. Engine calls are logged as (name, context, args) and
     answered by `natives`; a test fires the recorded latent actions / broadcasts the bound delegates itself. `objects`
     are what an ObjectConst names, by object name (a global's Default__<Ns>__<Name>_C); two VMs sharing one see one."""
+    max_steps = 100000   # statements one call may run before it counts as a runaway loop; a test of big input raises it
+
     def __init__(s, base, natives=None, isa=None, objects=None, **self_vars):
         s.base, s.natives, s.objects = base, dict(natives or {}), objects if objects is not None else {}
         s.exports = {e['name'] for e in dumpexp.load(base)[5]}
@@ -211,11 +213,13 @@ class VM:
         if not persistent:
             # A frame starts zeroed, its locals constructed under FUNC_HasDefaults (ScriptCore.cpp 909-916): a struct
             # local is a struct of zeros, or what InitializeValue leaves in it (runscript.frame_defaults: FTransform's
-            # identity, FHitResult's Time 1, a UserDefinedStruct's defaults), which a Make Struct's temp holds. A
-            # function base has no export of (a class chain's parent's) is left as it was.
+            # identity, FHitResult's Time 1, a UserDefinedStruct's defaults), which a Make Struct's temp holds; a
+            # string, name, text or container local is the empty one zeroed memory is. A function base has no export
+            # of (a class chain's parent's) is left as it was.
             try:
-                env.update((p, {}) for p, t in runscript.props_of(s.base, fn).items()
-                           if t == 'StructProperty' and p not in names)
+                env.update((p, cleared(t)) for p, t in runscript.props_of(s.base, fn).items()
+                           if t in ('StructProperty', 'StrProperty', 'NameProperty', 'TextProperty', 'ArrayProperty',
+                                    'SetProperty', 'MapProperty') and p not in names)
                 env.update((p, v) for p, v in runscript.frame_defaults(s.base, fn).items()
                            if not isinstance(v, runscript.Unconstructed))
             except StopIteration: pass
@@ -239,6 +243,11 @@ class VM:
             if o == 0x2A: return None
             if o == 0x20: return s.objects.get(n.val, n.val)
             if o in (0x1D, 0x1E, 0x1F, 0x34, 0x24, 0x2C, 0x35, 0x21, 0x5B, 0x37): return n.val
+            if o == 0x65: return [ev(x) for x in n.kids]               # ArrayConst: a fresh array of its elements
+            if o == 0x3F:                                               # MapConst: a fresh map, each pair Added
+                v, e = {}, [ev(x) for x in n.kids]
+                for k, x in zip(e[::2], e[1::2]): runscript._map_add(v, k, x)
+                return v
             if o in (0x22, 0x23, 0x2B, 0x41): return copy.deepcopy(n.val)      # 5.6's LWC struct consts (runscript.P5)
             if o == 0x11: return n.val[1]                                      # EX_BitFieldConst: the uint8 bitfield value (runscript.P5)
             if o == 0x38 and n.val == 'DoubleToFloat': return runscript._single(ev(n.kids[0]))
@@ -407,7 +416,7 @@ class VM:
             return lambda v: store(dest, v, ctx)
 
         pc, flow = 0, []                                    # flow: the execution-flow stack, as runscript keeps it
-        for _ in range(100000):
+        for _ in range(s.max_steps):
             n = stmts[pc]; o = n.op; pc += 1
             named = o == 0xF and n.kids[1].op == 0x2F and s.struct_const \
                 and s.struct_const(n.kids[1].val, list(range(len(n.kids[1].kids))))
