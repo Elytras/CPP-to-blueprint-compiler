@@ -146,6 +146,7 @@ Notes:
 | <a id="namespaces-and-folders.namespace-tally-int32-hits"></a>`namespace Tally { int32 Hits; }` | A global variable in a namespace gets no subfolder. See [Global variables](#global-variables). | Yes |
 | <a id="namespaces-and-folders.namespace-game-mymods-hello"></a>`namespace Game::_MyMods::Hello { class Hello : public AActor {}; }` beside a plain `class Hello` | Both land on `/Game/_MyMods/Hello/Hello`. Refused: "would both be cooked as". | Refused |
 | <a id="namespaces-and-folders.class-pistol-public-rifle"></a>`class Pistol : public Rifle` in `namespace Weapons`, when another namespace also declares a `Rifle` | Refused: "derives from an undeclared class: Rifle". Write `Weapons::Rifle`. | Refused |
+| <a id="namespaces-and-folders.short-name-own-namespace"></a>`Rifle *Held;`, a parameter `Rifle *R` or a local in a method, inside `namespace Weapons`, when another namespace also declares a `Rifle` | `Weapons::Rifle`, as C++ finds it: a member's or a function's own namespace (or one around it) gives the short name its class. The same holds for an enum. | Yes |
 
 ```cpp
 namespace Weapons {
@@ -171,9 +172,9 @@ class WPN_GrapplingGun_Long : public WPN_GrapplingGun_C {   // /Game/WeaponsNToo
 
 Notes:
 
-- When two namespaces each declare a class of the same name, write the qualified name everywhere, also inside the
-  class's own namespace. The short name is refused as a base class. As a variable's type it compiles with no warning,
-  but the variable becomes an address (an Integer64 variable), not an object reference.
+- When two namespaces each declare a class of the same name, the short name works inside the class's own namespace
+  for a member's, a parameter's and a local's type, but not as a base class: write the qualified name there, and
+  everywhere outside the namespace.
 
 ### Sharing a class between mods: UE_CLASS
 
@@ -2587,7 +2588,7 @@ the body, as for an inline function.
 | <a id="lambdas.g-l-int32-b"></a>`[G = L](int32 B) { return G(B) * 2; }`, `[G = [V](int32 A) { ... }]` | An init-capture that holds a lambda is that lambda under another name, as one captured by its own name is: `G(B)` expands its body. A mutable one copied this way is refused, as any copy of one is (`which would fork its state`). | Yes |
 | <a id="lambdas.this-int32-a-m-a"></a>`[this](int32 A) { M += A; return M; }`, members | `this` is the object. The body names what it names where it was written: the class, and a call's world context, are those of the lambda's own function, whichever function it is called from. | Yes |
 | <a id="lambdas.const-int32-r-return-v"></a>`const int32 R = [&] { return V * 2; }();` | A lambda called where it is written expands in place, and its value is the return. | Yes |
-| <a id="lambdas.apply-5-int32-a-x"></a>`Apply(5, [&](int32 A) { X += A; return X; })` | A lambda passed to an inline function or template binds its parameter, whatever `F`, `F&` or `const F&` it is: no local and no copy, and each call of the parameter expands the lambda. A lambda that captures by reference makes the call keep a caller's variable out of a parameter that only reads it, as a reference parameter does. | Yes |
+| <a id="lambdas.apply-5-int32-a-x"></a>`Apply(5, [&](int32 A) { X += A; return X; })` | A lambda passed to an inline function or template binds its parameter, whatever `F`, `F&` or `const F&` it is: no local and no copy, and each call of the parameter expands the lambda. A lambda that captures by reference makes the call keep a caller's variable out of a parameter that only reads it, as a reference parameter does. Any method may pass one, a `UE_PATCH`'s and a static's included. | Yes |
 | <a id="lambdas.auto-a-auto-b-return"></a>`[](auto A, auto B) { return A + B; }` | A generic lambda expands as the specialization each call names. | Yes |
 | <a id="lambdas.a-lambda-calling-or-capturing"></a>A lambda calling, or capturing, another lambda | Each is expanded where its call is written. A mutable one cannot be captured by value. | Yes |
 | <a id="lambdas.ukismetsystemlibrary-delay-0-5f"></a>`UKismetSystemLibrary::Delay(0.5f);` in the body | The function that calls it becomes latent, and a snapshot lives in the frame across the wait. | Yes |
@@ -2975,6 +2976,7 @@ Notes:
 | <a id="templates.instance-name-clash"></a>`Id<AActor>()` beside `Id<AActor *>()`, or `FTag<AActor>` beside `FTag<AActor *>` | Refused (`would be cooked as`, `would both be cooked as`): two instantiations whose arguments spell one name. Use only one of them, or make the function template `inline`. | Refused |
 | <a id="templates.pack-instance"></a>`template <class... T> int32 Count(T... V)` without `inline`, called as `Count(1, 2.0f, true)` | Count__int32_float_bool, with one parameter per argument, V_0, V_1 and V_2; `sizeof...(V)` is 3 in it. `Count()` calls Count__. | Yes |
 | <a id="templates.lambda-argument"></a>`Apply(5, [&](int32 A) { ... })`, where `Apply` is a template without `inline` | Expanded at the call, as an inline template is: a lambda's type has no name to give an instantiation, and a lambda is no value a function can take; see [Lambdas](#lambdas). | Yes |
+| <a id="templates.same-leaf"></a>`TArray<V *> Cells;`, `NewObject<V>(Outer)` or `C->Hue = Hue;` (a `TEnum` member) in `template <class V> inline ...`, with V a class whose short name another namespace's class shares (`Red::UCell` beside `Blue::UCell`, the SDK's game classes of one name in two folders) | Compiles. clang spells such a type of an instantiation by its short name (`TArray<UCell *>`, `TSubclassOf<UCell>`, `TEnum<EHue>`), and each is the class or enum the same function names in full: its parameters, the template's arguments. The same holds for `NewObject<Red::UCell>(this)` and a `TEnum` member assigned outside a template, whose Objects.h and TEnum bodies spell it short too. | Yes |
 | <a id="templates.static-member-template"></a>`template <class T> static T Get(T V)` in a class of the mod's own, without `inline` | A static of the class per instantiation, `Get__int32`, called as any static of it is. A call from another mod names that function in the class's package, which has it only if a source of the class's own mod instantiates it: by calling it, or with an explicit instantiation such as `template float UMyLib::Get<float>(float);`, which makes Get__float with no call. A call from another mod's header warns that the function is there only if that mod instantiated it. A static member template of a UE_STRUCT or of an engine or game class is still expanded at the call. | Yes |
 | <a id="templates.struct-template"></a>`template <class T> struct FRange { UE_STRUCT; T Lo; T Hi; };` used as `FRange<float>` | One cooked struct per instantiation the source uses, FRange__float, in the mod's package as any UE_STRUCT, with its members under the same rules. Every spelling of the type is that struct: `FRange<int32>` and `FRange<int>`, `const FRange<float> &`, an alias of it, `TArray<FRange<float>>`, a member of another template's instantiation. | Yes |
 | <a id="templates.class-template"></a>`template <class T> class ATurret : public AActor { ... };` with `template class ATurret<float>;` | One cooked class per instantiation, ATurret__float_C, its methods Blueprint functions and its overrides events, as any class's are. The explicit instantiation makes C++ compile every method. | Yes |

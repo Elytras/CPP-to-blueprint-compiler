@@ -7370,6 +7370,67 @@ def template_instance_refusals():
 
 
 template_instance_refusals()
+
+
+def same_leaf():
+    """SameLeaf: Red::UCell and Blue::UCell, Red::EHue and Blue::EHue share their leaf, which clang spells bare in a
+    template's instantiation (a local TArray<V *>, NewObject's TSubclassOf<V>, a TEnum member assigned through V *) and
+    in TEnum's and NewObject's own bodies. Each is the class or enum the function names qualified, and runs as the C++
+    does."""
+    base = asset('SameLeaf')
+    keeps_invariants(base)
+    proves('templates.same-leaf')
+    for fn in ('SumRed', 'SumBlue'):
+        got = VM(base, {}).call(fn, A=Obj('UCell_C', N=3), B=Obj('UCell_C', N=4))
+        assert got == 72, (fn, got)                    # (3 + 4) * 10 + 2 elements
+    for fn, want in (('PaintRed', 1), ('PaintBlue', 2), ('PaintBlueHere', 1), ('PaintInLambda', 2)):
+        cell = Obj('UCell_C', Hue=0)
+        VM(base, {}).call(fn, C=cell)
+        assert cell.vars['Hue'] == want, (fn, cell.vars)
+    made = []
+    vm = VM(base, {'SpawnObject': lambda vm, ctx, cls, outer: made.append((cls, outer)) or Obj(cls, N=0)})
+    red = vm.call('MakeRed', N=6)
+    blue = vm.call('MakeBlue')
+    assert made == [('UCell_C', vm.self), ('UCell_C', vm.self)] and red.vars['N'] == 6 and blue is not red, (made, red.vars)
+    # Which UCell_C each names: both packages' classes are imported, each by the function that names it.
+    imports = import_paths(base)
+    mine = '/Game/_ElytrasMods/SameLeaf/'
+    for want in (mine + 'Red/UCell.UCell_C', mine + 'Blue/UCell.UCell_C', mine + 'Red/EHue.EHue', mine + 'Blue/EBlueHue.EBlueHue'):
+        assert want in imports, (want, imports)
+    # The short name inside its own namespace is that namespace's class: Red::AHolder's member, parameter and local.
+    holder = os.path.join(os.path.dirname(base), 'Red', 'AHolder')
+    keeps_invariants(holder)
+    proves('namespaces-and-folders.short-name-own-namespace')
+    imports = import_paths(holder)
+    assert mine + 'Red/UCell.UCell_C' in imports and mine + 'Blue/UCell.UCell_C' not in imports, imports
+    cell = Obj('UCell_C', N=9)
+    vm = VM(holder, {})
+    assert vm.call('Keep', C=cell) == 9 and vm.self.vars['Mine'] is cell, vm.self.vars
+    # A UE_PATCH's methods are lambda bodies too: a lambda passed to an inline template, from a static and a method.
+    comp_game = os.path.join(ROOT, 'CompTest', 'FSD', 'Content')
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'PatchLambda.cpp')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('#include "UeApi/Types.h"\n#include "UeApi/Engine.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/PatchLambda");\n'
+                    'class CompTest : public AActor {\npublic:\n  UE_CLASS("/Game/_ElytrasMods/CompTest/CompTest", "CompTest_C");\n'
+                    '  int32 Ticks;\n};\n'
+                    'template <typename L> inline int32 Run(const L &F) { return F(3); }\n'
+                    'class Tweaks : public CompTest {\n  UE_PATCH;\n'
+                    '  static int32 AddStatic(int32 V) { return Run([&](int32 A) { return A + V; }); }\n'
+                    '  int32 AddTicks() { return Run([&](int32 A) { return A * 10 + Ticks; }); }\n};\n')
+        out = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'PatchLambda')
+        os.makedirs(out)
+        proc = assetgen_compile([path, UEAPI, out, '--game', comp_game])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        b = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'CompTest', 'CompTest')
+        proves('lambdas.apply-5-int32-a-x')
+        assert VM(b, {}).call('AddStatic', V=4) == 7
+        assert VM(b, {}, Ticks=5).call('AddTicks') == 35
+    print('ok  SameLeaf: a class or enum whose leaf another shares is the one its function names, through a template\'s '
+          'instantiation and TEnum\'s and NewObject\'s own bodies; a UE_PATCH method passes a lambda to a template')
+
+
+same_leaf()
 asset_values()
 edits()
 path_edits()
