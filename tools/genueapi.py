@@ -70,7 +70,9 @@ CONTAINER = re.compile(r"^(?:const\s+)?(TArray|TSet|TMap)<(.*)>\s*&?$")
 # 7: a game Blueprint class is UE-prefixed without _C (bp_name), Foo_C an alias of it. The compiler still takes 6.
 # 8: a native class's interfaces are its C++ bases after the first, not UeNativeInterfaces; more of them, from game
 #    Blueprints' calls on self. The compiler still takes 7: there a member call to an interface function does not compile.
-GENUEAPI_VERSION = 8
+# 9: a value type's method may be overloads from two libraries, its __UeForward their statics joined by ';' (FString's
+#    Split). The compiler still takes 8: there the method forwards to the one static the marker names.
+GENUEAPI_VERSION = 9
 
 # Every dump file genueapi reads, read once: by its path (sdk_key) -> its text, or its undecoded bytes from the dump's
 # SDK.unity (open_unity). The passes each read the same headers again (parse_header, read_enum_forms, ...), and on a
@@ -1036,11 +1038,15 @@ def hidden(marks):
 # (UOBJECT_FORWARDS). A one-parameter Conv_ is `To<Target>()`: `Path.ToSoftClassPtr()`, `Vec.ToString()`. The value
 # types Types.h declares - FString, FName, FText and the soft pointers - get theirs through Methods_<T>.inc, which it
 # includes. A comment above each names the static and its header, which IntelliSense shows on hover: the call needs
-# that header. One function per name, /Script/Engine's first and then by package, as conversions() picks. Left out:
+# that header. Two libraries' functions of one name are overloads when their parameter counts differ (FString's Split:
+# UBlueprintPathsLibrary's three, UKismetStringLibrary's five), their marker the statics joined by ';' in declaration
+# order. Of a pair with one count, which a call could not tell apart, /Script/Engine's is kept and then by package, as
+# conversions() picks, except that UKismetStringLibrary's wins on FString; the clash is logged (CLASHES). Left out:
 # operators (Ops.json), the container libraries (Containers.h), a function taking a world context or a latent one (the
 # overloads that leave them out share the name), and a name the type already has.
 TYPE_TAKEN = {"FString": {"Data", "Length", "Capacity"}, "FName": {"Val"}, "FText": {"Val"},
               "TSoftObjectPtr": {"Path"}, "TSoftClassPtr": {"Path"}}
+CLASHES = []    # struct_methods' "<type>.<method>: <kept> kept, <other> left out", printed by write_type_methods
 TO_NAMES = {"int": "Int", "int64": "Int64", "uint8": "Byte", "bool": "Bool", "float": "Float", "double": "Double"}
 STRING_TEMPLATES = ("template <class T> struct TArray;", "template <class T> struct TSet;",
                     "template <class K, class V> struct TMap;", "template <class T> struct TSubclassOf;",
@@ -1056,9 +1062,9 @@ def to_name(ret):
 
 
 def struct_methods(classes):
-    """type -> {method: (library class, its function, return type, the parameters after the value)}, keyed by the
-    struct, FString / FName / FText, or the soft pointer template. Run after write_events, which fills NOT_CALLABLE and
-    REAL_FUNCS."""
+    """type -> {method: [(library class, its function, return type, the parameters after the value)], one per overload},
+    keyed by the struct, FString / FName / FText, or the soft pointer template. Run after write_events, which fills
+    NOT_CALLABLE and REAL_FUNCS. Fills CLASHES."""
     found = {}
     for k in sorted(classes, key=lambda k: (k.path != "/Script/Engine", k.path, k.cpp)):
         if k.is_bp or k.ue_name in CONTAINER_LIBS:
@@ -1081,10 +1087,19 @@ def struct_methods(classes):
                 continue
             mine = found.setdefault(s, {})
             taken = TYPE_TAKEN[s] if s in TYPE_TAKEN else set(n for _, n in STRUCTS[s].fields)
-            if name in taken or name == s or name in mine:
+            if name in taken or name == s:
                 continue
             refs = REF_PARMS.get((k.ue_name, real), ())
-            mine[name] = (k, fname, ret, [(const_ref(t) if n in refs else t, n) for t, n in rest])
+            this = (k, fname, ret, [(const_ref(t) if n in refs else t, n) for t, n in rest])
+            same = next((i for i, o in enumerate(mine.setdefault(name, [])) if len(o[3]) == len(rest)), None)
+            if same is None:
+                mine[name].append(this)
+                continue
+            kept, dropped = mine[name][same], this
+            if s == "FString" and k.cpp == "UKismetStringLibrary" and kept[0].cpp != k.cpp:
+                kept, dropped = this, kept
+                mine[name][same] = this
+            CLASHES.append("%s.%s: %s::%s kept, %s::%s left out" % (s, name, kept[0].cpp, kept[1], dropped[0].cpp, dropped[1]))
     return found
 
 
@@ -1093,16 +1108,17 @@ def method_lines(methods, spell):
     their markers for hidden()."""
     lines, marks = [], []
     for name in sorted(methods):
-        k, fname, ret, rest = methods[name]
-        lines.append("    // %s::%s (%s.h)" % (k.cpp, fname, k.header))
-        lines.append("    %s %s(%s) const;" % (spell(ret), name, ", ".join("%s %s" % (spell(t), n) for t, n in rest)))
-        marks.append('static constexpr const char* %s__UeForward = "%s::%s";' % (name, k.cpp, fname))
+        for k, fname, ret, rest in methods[name]:
+            lines.append("    // %s::%s (%s.h)" % (k.cpp, fname, k.header))
+            lines.append("    %s %s(%s) const;" % (spell(ret), name, ", ".join("%s %s" % (spell(t), n) for t, n in rest)))
+        marks.append('static constexpr const char* %s__UeForward = "%s";' % (
+            name, ";".join("%s::%s" % (k.cpp, fname) for k, fname, _, _ in methods[name])))
     return lines, marks
 
 
 def method_types(methods):
     """Every type a struct's methods name, for the forward declarations their header needs."""
-    return [t for _, _, ret, rest in methods.values() for t in [ret] + [t for t, _ in rest]]
+    return [t for overloads in methods.values() for _, _, ret, rest in overloads for t in [ret] + [t for t, _ in rest]]
 
 
 def forward_decls(types, pkg=None):
@@ -1133,6 +1149,8 @@ def write_type_methods(methods, spell, out_dir):
     print("  value-type methods: %d on %d types; %s" % (
         sum(len(m) for m in methods.values()), sum(1 for m in methods.values() if m),
         ", ".join("%s %d" % (s, len(methods.get(s, {}))) for s in sorted(TYPE_TAKEN))))
+    for c in CLASHES:
+        print("  method clash: " + c)
 
 
 # ---- subsystem getters ---------------------------------------------------------------------------------------

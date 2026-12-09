@@ -3955,6 +3955,7 @@ as a method of the struct, so calls chain the way the nodes do. FString, FName, 
 | <a id="methods-on-structs.assetdata-getexporttextname"></a>`AssetData.GetExportTextName()` | `UAssetRegistryHelpers::GetExportTextName(AssetData)`: the value goes first, the arguments after it. | Yes |
 | <a id="methods-on-structs.path-tosoftclassptr"></a>`Path.ToSoftClassPtr()`, `V.ToString()` | A one-argument `Conv_XToY` is `To<Y>()`: `Conv_SoftClassPathToSoftClassRef`, `Conv_VectorToString`. | Yes |
 | <a id="methods-on-structs.soft-loadclassasset-blocking"></a>`Soft.LoadClassAsset_Blocking()` | The same on a soft pointer, `UKismetSystemLibrary::LoadClassAsset_Blocking(Soft)`. | Yes |
+| <a id="methods-on-structs.s-split-delim-l-r"></a>`S.Split(Delim, L, R, ESearchCase::CaseSensitive, ESearchDir::FromStart)`, `S.Split(P, F, E)` | Two libraries' functions of one name are overloads when they take different numbers of arguments, and the call's count picks the library: five is `UKismetStringLibrary::Split`, the string node, which returns whether it found `Delim` and fills `L` and `R` only then; three is `UBlueprintPathsLibrary::Split`, the path's folder, base name and extension. | Yes |
 | <a id="methods-on-structs.a-library-function-taking-a"></a>A library function taking a world context, or a latent one, as a method | Not declared: call the static. | Not yet |
 
 ```cpp
@@ -3968,7 +3969,10 @@ Notes:
 
 - Hover a method in the editor: the comment above it names the library function and the UeApi header it is in. The
   call needs that header included; without it the compiler says "which is not declared here: include its UeApi header".
-- One function per name. Where two libraries have one, `/Script/Engine`'s wins; call the other as a static.
+- Where two libraries have a function of one name taking the same number of arguments, which a call could not tell
+  apart, one is a method and the other is called as a static: `/Script/Engine`'s wins, and on FString
+  `UKismetStringLibrary`'s. genueapi prints each such clash (`method clash:`); on DRG the one is FVector's
+  `GetAzimuthAndElevation`, `UFSDMath`'s left out.
 - A function whose first parameter is a non-const reference (it changes the value) is not a method.
 
 ### The player and the game

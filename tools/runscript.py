@@ -761,6 +761,9 @@ MATH5 = {
 # FLinearColor::BreakColor (KismetMathLibrary.inl) writes each float& from the color's own members.
 OUTS5 = {'BreakColor': lambda ev, store, a: [store(a[k + 1], m) for k, m in enumerate(_members(ev(a[0]), 'R G B A'))
                                              if k + 1 < len(a)] and None}
+# Natives that write through a reference parameter on any engine, by (package base, import index) as MATH's keyed rows
+# are: one package can import two functions of one name (FString's two Split methods). A test fills it.
+OUTS = {}
 # The natives above whose parameters are a native float (RC's UeApi, Engine.h), by argument index; '&' marks a float&
 # the native writes. A Blueprint real is a double on 5.6, so each takes a float temp and a conversion (FloatRefRc's
 # __Single0__.., MathRc's Tolerance literal): a double handed straight in is what double_into_float5 stops.
@@ -1156,6 +1159,8 @@ def run(base, function, self_vars=None, **parms):
             # wrapper StructProperty: a bare container local is left as it was.
             return CONTAINERS[n.val](ev, lambda d, v: d is n.kids[2] or store(d, v), n.kids)
         if o in (0x1C, 0x46, 0x68) and n.val in CONTAINERS: return CONTAINERS[n.val](ev, store, n.kids)
+        if o in (0x1C, 0x46, 0x68) and (base, getattr(n, 'imp', None)) in OUTS:
+            return OUTS[(base, n.imp)](ev, store, n.kids)
         if o in (0x1C, 0x46, 0x68) and ue5 and n.val in OUTS5 and n.val not in MATH: return OUTS5[n.val](ev, store, n.kids)
         if o in (0x1C, 0x46, 0x68):
             fn = MATH.get((base, getattr(n, 'imp', None))) or MATH.get(n.val)    # one package can import two classes' Fn

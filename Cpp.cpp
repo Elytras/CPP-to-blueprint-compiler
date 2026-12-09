@@ -10520,6 +10520,23 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
            that static's: its declaration, purity, flags and world-context wiring. */
         if (auto Fw = R->Forwards.find(MethodName); Decl != R->Methods.end() && Fw != R->Forwards.end())
         {
+            /* Overloads from two libraries (FString's Split: UBlueprintPathsLibrary's and UKismetStringLibrary's) share
+               one marker, their statics joined by ';' in declaration order: the one clang picked says which. */
+            std::string Forward = Fw->second;
+            if (Forward.find(';') != std::string::npos)
+            {
+                size_t Nth = 0;
+                for (const Json* M : R->AllMethods)
+                {
+                    if (M->value("id", std::string()) == DeclId) break;
+                    if (Name(*M) == MethodName) ++Nth;
+                }
+                for (size_t At = 0, End; At <= Forward.size(); At = End + 1, --Nth)
+                {
+                    End = std::min(Forward.find(';', At), Forward.size());
+                    if (!Nth) { Forward = Forward.substr(At, End - At); break; }
+                }
+            }
             if (K == "CXXMemberCallExpr") Receiver = Strip(First(*Callee));
             if (!Receiver) { *Err = MethodName + "(): TODO: only a call on an object (`Obj->" + MethodName + "()`)"; return false; }
             /* A constructor's SetupAttachment, called in a function: it attaches at once, as OnRegister does after a
@@ -10534,19 +10551,19 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
                        "UE_DEFAULTS to place a component of the class's own\n", Cur->CppName.c_str(), CurFnName.c_str());
             /* No `::`: a free inline function (UObject_GetOuter), expanded here with the object as its first argument.
                Found by name, first in document order: walking FreeInlines would take whichever address sorts first. */
-            if (Fw->second.find("::") == std::string::npos)
+            if (Forward.find("::") == std::string::npos)
             {
                 const Json* Def = nullptr;
-                for (const Json* N : FreeInlineOrder) if (Name(*N) == Fw->second) { Def = N; break; }
-                if (!Def) { *Err = MethodName + "() is " + Fw->second + ", which is not declared here: include its UeApi header"; return false; }
+                for (const Json* N : FreeInlineOrder) if (Name(*N) == Forward) { Def = N; break; }
+                if (!Def) { *Err = MethodName + "() is " + Forward + ", which is not declared here: include its UeApi header"; return false; }
                 Out.bReceiverIsArg = true;
-                return ExpandInline(CallExprNode, *Def, Fw->second, false, BP, Out, Err, Receiver);
+                return ExpandInline(CallExprNode, *Def, Forward, false, BP, Out, Err, Receiver);
             }
-            const size_t Sep = Fw->second.rfind("::");
-            const FRecord* Lib = Sep == std::string::npos ? nullptr : Find(Fw->second.substr(0, Sep));
-            const std::string Target = Sep == std::string::npos ? std::string() : Fw->second.substr(Sep + 2);
+            const size_t Sep = Forward.rfind("::");
+            const FRecord* Lib = Sep == std::string::npos ? nullptr : Find(Forward.substr(0, Sep));
+            const std::string Target = Sep == std::string::npos ? std::string() : Forward.substr(Sep + 2);
             if (!Lib || !Lib->Methods.count(Target))
-            { *Err = MethodName + "() is " + Fw->second + ", which is not declared here: include its UeApi header"; return false; }
+            { *Err = MethodName + "() is " + Forward + ", which is not declared here: include its UeApi header"; return false; }
             R = Lib;
             MethodName = Target;
             Decl = R->Methods.find(MethodName);
