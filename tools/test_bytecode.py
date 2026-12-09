@@ -1372,6 +1372,49 @@ for s in ('', 'a', 'gold', 'héllo wörld'):
     assert run(asset('StringLen'), 'Member', {'Name': ''}, S=s)[0] == len(s), s
     assert run(asset('StringLen'), 'Concat', A=s, B='xy')[0] == len(s) + 2, s
 print('ok  StringLen: S.Len() is the Len node')
+
+
+def string_split():
+    """StringSplit: FString's Split is two overloads, the argument count picking the library. Each native is modelled
+    on its engine source: UKismetStringLibrary::Split is FString::Split (UnrealString.h), which finds InStr from the
+    start or the end, ignoring case or not, and writes both sides only when it finds it; UBlueprintPathsLibrary::Split
+    is FPaths::Split (Paths.cpp): GetPath, GetBaseFilename and GetExtension of the path."""
+    base = asset('StringSplit')
+    paths = import_paths(base)
+    assert '/Script/Engine.KismetStringLibrary:Split' in paths and '/Script/Engine.BlueprintPathsLibrary:Split' in paths, paths
+
+    def words(ev, store, a):
+        src, sep, case, from_end = ev(a[0]), ev(a[1]), ev(a[4]), ev(a[5])
+        hay, needle = (src.lower(), sep.lower()) if case == 1 else (src, sep)
+        at = hay.rfind(needle) if from_end == 1 else hay.find(needle)
+        if at < 0: return False
+        store(a[2], src[:at]); store(a[3], src[at + len(sep):])
+        return True
+
+    def path_split(ev, store, a):
+        p = ev(a[0])
+        slash = max(p.rfind('/'), p.rfind('\\'))
+        name = p[slash + 1:]
+        dot = name.rfind('.')
+        store(a[1], p[:slash] if slash >= 0 else ''); store(a[2], name[:dot] if dot >= 0 else name)
+        store(a[3], name[dot + 1:] if dot >= 0 else '')
+    for i, p in enumerate(paths):
+        if p == '/Script/Engine.KismetStringLibrary:Split': runscript.OUTS[(base, i)] = words
+        if p == '/Script/Engine.BlueprintPathsLibrary:Split': runscript.OUTS[(base, i)] = path_split
+    for src, from_end, want in (('a|b|c', False, (True, 'a', 'b|c')), ('a|b|c', True, (True, 'a|b', 'c')),
+                                ('abc', False, (False, '', '')), ('|x', True, (True, '', 'x'))):
+        me = {'Left': '', 'Right': ''}
+        got = run(base, 'Words', me, S=src, bFromEnd=from_end)[0]
+        assert (got, me['Left'] or '', me['Right'] or '') == want, (src, from_end, got, me, want)   # an unset local reads as 0
+    for src, want in (('Game/Maps/Level.umap', 'Game/Maps+Level+umap'), ('Readme', '+Readme+'),
+                      ('a/b.c/d', 'a/b.c+d+')):
+        got = run(base, 'Path', {}, S=src)[0]
+        assert got == want, (src, got, want)
+
+
+proves('methods-on-structs.s-split-delim-l-r')
+string_split()
+print('ok  StringSplit: S.Split(Delim, L, R, Case, Dir) is the string node, S.Split(P, F, E) the paths node')
 # A member taken of a struct `=` in a loop condition uses its place, which no statement before the loop can hold; an
 # assignment updated whose left side is no plain variable would locate it twice.
 refused('AssignMemberPlace', '  FCbPair S;\n  FCbPair T;\n'
