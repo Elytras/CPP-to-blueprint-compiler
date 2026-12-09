@@ -1896,7 +1896,7 @@ reads and writes against a fake memory. A few engine calls have stand-ins: `GetF
 run with `unsupported op ...` or `unsupported call <name>`, so a run that finishes has executed every instruction it
 reached. A run also stops on code that would misbehave in the real VM, such as a computed value passed to a native that
 reads that argument by address. runscript stops a loop past a million steps as a runaway, and runvm stops a function
-after 100,000 statements. In runvm an unknown opcode still stops the run, but a call with no native returns nothing
+after 100,000 statements (`vm.max_steps`, which a test of a big input raises). In runvm an unknown opcode still stops the run, but a call with no native returns nothing
 and the run goes on, so look in `vm.log` for calls you did not answer.
 
 Both read a UE 5.6 package (a RogueCore mod built with `ue: 5.6`) as they read a 4.27 one: the real is a Python float

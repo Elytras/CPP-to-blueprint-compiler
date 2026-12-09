@@ -298,6 +298,89 @@ void ExpandAliases(Json& N, const std::map<std::string, std::string>& InScope)
     for (Json& C : N) ExpandAliases(C, InScope);
 }
 
+/* Q with each name in it, a run of identifiers joined by `::`, replaced by what Fn makes of it. */
+template <class F> static std::string MapTypeNames(const std::string& Q, F&& Fn)
+{
+    std::string Out;
+    for (size_t I = 0; I < Q.size();)
+    {
+        if (!std::isalpha(uint8(Q[I])) && Q[I] != '_') { Out += Q[I++]; continue; }
+        size_t E = I;
+        for (;;)
+        {
+            while (E < Q.size() && (std::isalnum(uint8(Q[E])) || Q[E] == '_')) ++E;
+            if (E + 2 < Q.size() && Q.compare(E, 2, "::") == 0 && (std::isalpha(uint8(Q[E + 2])) || Q[E + 2] == '_')) E += 2;
+            else break;
+        }
+        Out += Fn(Q.substr(I, E - I));
+        I = E;
+    }
+    return Out;
+}
+
+/* Fn on every node's `type` under N. */
+static void ForEachType(Json& N, const std::function<void(Json&)>& Fn)
+{
+    if (!N.is_structured()) return;
+    if (N.is_object())
+        if (auto T = N.find("type"); T != N.end() && T->is_object()) Fn(*T);
+    for (Json& C : N) ForEachType(C, Fn);
+}
+
+/* A leaf that several classes or enums share (Find's Bare holds none of them), spelled bare in one function or class
+   template instance, Unit. clang spells a type of a template's instantiation by its leaf where the source named it
+   qualified: `TArray<V *>` with V the game's UJSONValue is `TArray<UJSONValue *>`, NewObject's parameter is
+   `TSubclassOf<UJSONValue>`, a TEnum's own methods take `TEnum<EJSONType>`. The same Unit names the type qualified
+   somewhere - its parameters, the template's arguments, the expression the value came from - and the namespace Unit
+   is in may hold a class or enum of that leaf, which C++ would find first. Where those give exactly one, the bare
+   leaf is written as it; two leave it bare, and Find still refuses it. */
+static void QualifyBareLeaves(Json& Unit, const std::set<std::string>& Leaves, const std::string& Ns,
+                              const std::function<bool(const std::string&)>& Known)
+{
+    std::map<std::string, std::set<std::string>> Seen;       // a leaf spelled bare -> its qualified spellings in Unit
+    std::set<std::string> Bare;
+    ForEachType(Unit, [&](Json& T) {
+        for (const char* Key : { "qualType", "desugaredQualType" })
+            if (auto Q = T.find(Key); Q != T.end() && Q->is_string())
+                MapTypeNames(Q->get_ref<const std::string&>(), [&](const std::string& Name) {
+                    if (const std::string Leaf = LeafOf(Name); Leaves.count(Leaf))
+                    {
+                        if (Name == Leaf) Bare.insert(Leaf);
+                        else if (Known(Name)) Seen[Leaf].insert(Name);
+                    }
+                    return std::string();
+                });
+    });
+    if (Bare.empty()) return;
+    for (const std::string& Leaf : Bare)
+        for (std::string In = Ns; !In.empty(); In = In.rfind("::") == std::string::npos ? "" : In.substr(0, In.rfind("::")))
+            if (Known(In + "::" + Leaf)) { Seen[Leaf].insert(In + "::" + Leaf); break; }
+    ForEachType(Unit, [&](Json& T) {
+        auto Q = T.find("qualType");
+        if (Q == T.end() || !Q->is_string()) return;
+        *Q = MapTypeNames(Q->get_ref<const std::string&>(), [&](const std::string& Name) {
+            const auto S = Bare.count(Name) ? Seen.find(Name) : Seen.end();
+            return S != Seen.end() && S->second.size() == 1 ? *S->second.begin() : Name;
+        });
+    });
+}
+
+/* QualifyBareLeaves over every function with a body, member and class template instance under N, in namespace Ns. */
+static void QualifyBareLeavesUnder(Json& N, const std::string& Ns, const std::set<std::string>& Leaves,
+                                   const std::function<bool(const std::string&)>& Known)
+{
+    if (!N.is_object()) return;
+    const std::string K = Kind(N);
+    std::string In = Ns;
+    if (K == "NamespaceDecl" && N.contains("name")) In = (Ns.empty() ? "" : Ns + "::") + Name(N);
+    bool bBody = false;
+    if (K == "FunctionDecl" || K == "CXXMethodDecl" || K == "CXXConstructorDecl" || K == "CXXConversionDecl")
+        ForEach(N, [&](const Json& B) { bBody = bBody || Kind(B) == "CompoundStmt"; });
+    if (bBody || K == "ClassTemplateSpecializationDecl" || K == "FieldDecl") { QualifyBareLeaves(N, Leaves, In, Known); return; }
+    if (auto C = N.find("inner"); C != N.end())
+        for (Json& Child : *C) QualifyBareLeavesUnder(Child, In, Leaves, Known);
+}
+
 /* The same for an alias declared in a function, `using T = int32;` or a typedef: it means what it says from its
    declaration to the end of the block holding it, nested blocks included. */
 void ExpandLocalAliases(Json& N, const std::map<std::string, std::string>& InScope)
@@ -4282,6 +4365,15 @@ bool FCompiler::Collect(std::string* Err)
     for (const auto& [A, T] : GlobalAliases)
         if (T.find('<') != std::string::npos || Records.count(StripTypeKeywords(T)) || EnumDecls.count(StripTypeKeywords(T))) Expand[A] = T;
     ExpandAliases(const_cast<Json&>(Doc), Expand);   // with none to expand it still drops a global `::`
+    {
+        std::set<std::string> Leaves = Ambiguous;
+        std::map<std::string, int32> EnumLeaves;
+        for (const auto& [E, Entries] : EnumDecls) ++EnumLeaves[LeafOf(E)];
+        for (const auto& [Leaf, Count] : EnumLeaves) if (Count > 1) Leaves.insert(Leaf);
+        if (!Leaves.empty())
+            QualifyBareLeavesUnder(const_cast<Json&>(Doc), std::string(), Leaves,
+                                   [&](const std::string& Q) { return Records.count(Q) > 0 || EnumDecls.count(Q) > 0; });
+    }
     InferFromSources(EnumMarks, EnumUnderlying);
     /* A `__UeName` marker names a struct, enum or UE_ASSET_DEFAULTS asset the source declares, or it would rename
        nothing. Another mod's struct (UE_STRUCT_IN, or a folder's) was given the path its C++ name makes; the marker's
@@ -10428,6 +10520,23 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
            that static's: its declaration, purity, flags and world-context wiring. */
         if (auto Fw = R->Forwards.find(MethodName); Decl != R->Methods.end() && Fw != R->Forwards.end())
         {
+            /* Overloads from two libraries (FString's Split: UBlueprintPathsLibrary's and UKismetStringLibrary's) share
+               one marker, their statics joined by ';' in declaration order: the one clang picked says which. */
+            std::string Forward = Fw->second;
+            if (Forward.find(';') != std::string::npos)
+            {
+                size_t Nth = 0;
+                for (const Json* M : R->AllMethods)
+                {
+                    if (M->value("id", std::string()) == DeclId) break;
+                    if (Name(*M) == MethodName) ++Nth;
+                }
+                for (size_t At = 0, End; At <= Forward.size(); At = End + 1, --Nth)
+                {
+                    End = std::min(Forward.find(';', At), Forward.size());
+                    if (!Nth) { Forward = Forward.substr(At, End - At); break; }
+                }
+            }
             if (K == "CXXMemberCallExpr") Receiver = Strip(First(*Callee));
             if (!Receiver) { *Err = MethodName + "(): TODO: only a call on an object (`Obj->" + MethodName + "()`)"; return false; }
             /* A constructor's SetupAttachment, called in a function: it attaches at once, as OnRegister does after a
@@ -10442,19 +10551,19 @@ bool FCompiler::LowerCallBody(const Json& CallExprNode, FBlueprintClass& BP, FCa
                        "UE_DEFAULTS to place a component of the class's own\n", Cur->CppName.c_str(), CurFnName.c_str());
             /* No `::`: a free inline function (UObject_GetOuter), expanded here with the object as its first argument.
                Found by name, first in document order: walking FreeInlines would take whichever address sorts first. */
-            if (Fw->second.find("::") == std::string::npos)
+            if (Forward.find("::") == std::string::npos)
             {
                 const Json* Def = nullptr;
-                for (const Json* N : FreeInlineOrder) if (Name(*N) == Fw->second) { Def = N; break; }
-                if (!Def) { *Err = MethodName + "() is " + Fw->second + ", which is not declared here: include its UeApi header"; return false; }
+                for (const Json* N : FreeInlineOrder) if (Name(*N) == Forward) { Def = N; break; }
+                if (!Def) { *Err = MethodName + "() is " + Forward + ", which is not declared here: include its UeApi header"; return false; }
                 Out.bReceiverIsArg = true;
-                return ExpandInline(CallExprNode, *Def, Fw->second, false, BP, Out, Err, Receiver);
+                return ExpandInline(CallExprNode, *Def, Forward, false, BP, Out, Err, Receiver);
             }
-            const size_t Sep = Fw->second.rfind("::");
-            const FRecord* Lib = Sep == std::string::npos ? nullptr : Find(Fw->second.substr(0, Sep));
-            const std::string Target = Sep == std::string::npos ? std::string() : Fw->second.substr(Sep + 2);
+            const size_t Sep = Forward.rfind("::");
+            const FRecord* Lib = Sep == std::string::npos ? nullptr : Find(Forward.substr(0, Sep));
+            const std::string Target = Sep == std::string::npos ? std::string() : Forward.substr(Sep + 2);
             if (!Lib || !Lib->Methods.count(Target))
-            { *Err = MethodName + "() is " + Fw->second + ", which is not declared here: include its UeApi header"; return false; }
+            { *Err = MethodName + "() is " + Forward + ", which is not declared here: include its UeApi header"; return false; }
             R = Lib;
             MethodName = Target;
             Decl = R->Methods.find(MethodName);
@@ -28490,7 +28599,7 @@ bool FCompiler::Run(const std::string& SourcePath, const std::string& IncludeDir
         for (const auto& M : MemberTemplates) Bodies.push_back(const_cast<Json*>(M.second));
         for (const auto& Entry : Records)
         {
-            if (!Entry.second.IsGenerated() && !Entry.second.IsModStruct()) continue;
+            if (!Entry.second.IsGenerated() && !Entry.second.IsModStruct() && !Entry.second.bIsPatch) continue;
             for (const auto& M : Entry.second.Methods) Bodies.push_back(const_cast<Json*>(M.second));
             for (const auto& M : Entry.second.MethodDefs) Bodies.push_back(const_cast<Json*>(M.second));
             for (const auto& M : Entry.second.Inlines) Bodies.push_back(const_cast<Json*>(M.second));

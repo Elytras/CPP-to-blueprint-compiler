@@ -1372,6 +1372,49 @@ for s in ('', 'a', 'gold', 'héllo wörld'):
     assert run(asset('StringLen'), 'Member', {'Name': ''}, S=s)[0] == len(s), s
     assert run(asset('StringLen'), 'Concat', A=s, B='xy')[0] == len(s) + 2, s
 print('ok  StringLen: S.Len() is the Len node')
+
+
+def string_split():
+    """StringSplit: FString's Split is two overloads, the argument count picking the library. Each native is modelled
+    on its engine source: UKismetStringLibrary::Split is FString::Split (UnrealString.h), which finds InStr from the
+    start or the end, ignoring case or not, and writes both sides only when it finds it; UBlueprintPathsLibrary::Split
+    is FPaths::Split (Paths.cpp): GetPath, GetBaseFilename and GetExtension of the path."""
+    base = asset('StringSplit')
+    paths = import_paths(base)
+    assert '/Script/Engine.KismetStringLibrary:Split' in paths and '/Script/Engine.BlueprintPathsLibrary:Split' in paths, paths
+
+    def words(ev, store, a):
+        src, sep, case, from_end = ev(a[0]), ev(a[1]), ev(a[4]), ev(a[5])
+        hay, needle = (src.lower(), sep.lower()) if case == 1 else (src, sep)
+        at = hay.rfind(needle) if from_end == 1 else hay.find(needle)
+        if at < 0: return False
+        store(a[2], src[:at]); store(a[3], src[at + len(sep):])
+        return True
+
+    def path_split(ev, store, a):
+        p = ev(a[0])
+        slash = max(p.rfind('/'), p.rfind('\\'))
+        name = p[slash + 1:]
+        dot = name.rfind('.')
+        store(a[1], p[:slash] if slash >= 0 else ''); store(a[2], name[:dot] if dot >= 0 else name)
+        store(a[3], name[dot + 1:] if dot >= 0 else '')
+    for i, p in enumerate(paths):
+        if p == '/Script/Engine.KismetStringLibrary:Split': runscript.OUTS[(base, i)] = words
+        if p == '/Script/Engine.BlueprintPathsLibrary:Split': runscript.OUTS[(base, i)] = path_split
+    for src, from_end, want in (('a|b|c', False, (True, 'a', 'b|c')), ('a|b|c', True, (True, 'a|b', 'c')),
+                                ('abc', False, (False, '', '')), ('|x', True, (True, '', 'x'))):
+        me = {'Left': '', 'Right': ''}
+        got = run(base, 'Words', me, S=src, bFromEnd=from_end)[0]
+        assert (got, me['Left'] or '', me['Right'] or '') == want, (src, from_end, got, me, want)   # an unset local reads as 0
+    for src, want in (('Game/Maps/Level.umap', 'Game/Maps+Level+umap'), ('Readme', '+Readme+'),
+                      ('a/b.c/d', 'a/b.c+d+')):
+        got = run(base, 'Path', {}, S=src)[0]
+        assert got == want, (src, got, want)
+
+
+proves('methods-on-structs.s-split-delim-l-r')
+string_split()
+print('ok  StringSplit: S.Split(Delim, L, R, Case, Dir) is the string node, S.Split(P, F, E) the paths node')
 # A member taken of a struct `=` in a loop condition uses its place, which no statement before the loop can hold; an
 # assignment updated whose left side is no plain variable would locate it twice.
 refused('AssignMemberPlace', '  FCbPair S;\n  FCbPair T;\n'
@@ -7370,6 +7413,67 @@ def template_instance_refusals():
 
 
 template_instance_refusals()
+
+
+def same_leaf():
+    """SameLeaf: Red::UCell and Blue::UCell, Red::EHue and Blue::EHue share their leaf, which clang spells bare in a
+    template's instantiation (a local TArray<V *>, NewObject's TSubclassOf<V>, a TEnum member assigned through V *) and
+    in TEnum's and NewObject's own bodies. Each is the class or enum the function names qualified, and runs as the C++
+    does."""
+    base = asset('SameLeaf')
+    keeps_invariants(base)
+    proves('templates.same-leaf')
+    for fn in ('SumRed', 'SumBlue'):
+        got = VM(base, {}).call(fn, A=Obj('UCell_C', N=3), B=Obj('UCell_C', N=4))
+        assert got == 72, (fn, got)                    # (3 + 4) * 10 + 2 elements
+    for fn, want in (('PaintRed', 1), ('PaintBlue', 2), ('PaintBlueHere', 1), ('PaintInLambda', 2)):
+        cell = Obj('UCell_C', Hue=0)
+        VM(base, {}).call(fn, C=cell)
+        assert cell.vars['Hue'] == want, (fn, cell.vars)
+    made = []
+    vm = VM(base, {'SpawnObject': lambda vm, ctx, cls, outer: made.append((cls, outer)) or Obj(cls, N=0)})
+    red = vm.call('MakeRed', N=6)
+    blue = vm.call('MakeBlue')
+    assert made == [('UCell_C', vm.self), ('UCell_C', vm.self)] and red.vars['N'] == 6 and blue is not red, (made, red.vars)
+    # Which UCell_C each names: both packages' classes are imported, each by the function that names it.
+    imports = import_paths(base)
+    mine = '/Game/_ElytrasMods/SameLeaf/'
+    for want in (mine + 'Red/UCell.UCell_C', mine + 'Blue/UCell.UCell_C', mine + 'Red/EHue.EHue', mine + 'Blue/EBlueHue.EBlueHue'):
+        assert want in imports, (want, imports)
+    # The short name inside its own namespace is that namespace's class: Red::AHolder's member, parameter and local.
+    holder = os.path.join(os.path.dirname(base), 'Red', 'AHolder')
+    keeps_invariants(holder)
+    proves('namespaces-and-folders.short-name-own-namespace')
+    imports = import_paths(holder)
+    assert mine + 'Red/UCell.UCell_C' in imports and mine + 'Blue/UCell.UCell_C' not in imports, imports
+    cell = Obj('UCell_C', N=9)
+    vm = VM(holder, {})
+    assert vm.call('Keep', C=cell) == 9 and vm.self.vars['Mine'] is cell, vm.self.vars
+    # A UE_PATCH's methods are lambda bodies too: a lambda passed to an inline template, from a static and a method.
+    comp_game = os.path.join(ROOT, 'CompTest', 'FSD', 'Content')
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'PatchLambda.cpp')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('#include "UeApi/Types.h"\n#include "UeApi/Engine.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/PatchLambda");\n'
+                    'class CompTest : public AActor {\npublic:\n  UE_CLASS("/Game/_ElytrasMods/CompTest/CompTest", "CompTest_C");\n'
+                    '  int32 Ticks;\n};\n'
+                    'template <typename L> inline int32 Run(const L &F) { return F(3); }\n'
+                    'class Tweaks : public CompTest {\n  UE_PATCH;\n'
+                    '  static int32 AddStatic(int32 V) { return Run([&](int32 A) { return A + V; }); }\n'
+                    '  int32 AddTicks() { return Run([&](int32 A) { return A * 10 + Ticks; }); }\n};\n')
+        out = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'PatchLambda')
+        os.makedirs(out)
+        proc = assetgen_compile([path, UEAPI, out, '--game', comp_game])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        b = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'CompTest', 'CompTest')
+        proves('lambdas.apply-5-int32-a-x')
+        assert VM(b, {}).call('AddStatic', V=4) == 7
+        assert VM(b, {}, Ticks=5).call('AddTicks') == 35
+    print('ok  SameLeaf: a class or enum whose leaf another shares is the one its function names, through a template\'s '
+          'instantiation and TEnum\'s and NewObject\'s own bodies; a UE_PATCH method passes a lambda to a template')
+
+
+same_leaf()
 asset_values()
 edits()
 path_edits()
