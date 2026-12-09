@@ -61,7 +61,7 @@ class P(W):
         elif op in (4, 0x4E, 0x4F): k.append(s.node())
         elif op == 6: n.val = s.i32()
         elif op == 7: n.val = s.i32(); k.append(s.node())
-        elif op in (0xB, 0x16, 0x17, 0x25, 0x26, 0x27, 0x28, 0x2A, 0x2D, 0x30, 0x32, 0x3A, 0x3C, 0x4D, 0x53): pass
+        elif op in (0xB, 0x16, 0x17, 0x25, 0x26, 0x27, 0x28, 0x2A, 0x2D, 0x30, 0x32, 0x3A, 0x3C, 0x4D, 0x53, 0x66, 0x40): pass
         elif op == 0x2F:                                             # StructConst: the struct by bare name, its size,
             p = s.ptr().split(':', 1)[-1]                            # then its members up to EX_EndStructConst
             n.val = p.split("'")[1] if "'" in p else p
@@ -89,6 +89,8 @@ class P(W):
             if op != 0x31: n.val = s.i32()
             s.args(k, op + 1)
         elif op == 0x67: k.append(s.node())                          # SoftObjectConst: its path string
+        elif op == 0x65: s.fieldpath(); s.i32(); s.args(k, 0x66)      # ArrayConst: inner property, count, elements to EndArrayConst
+        elif op == 0x3F: s.fieldpath(); s.fieldpath(); s.i32(); s.args(k, 0x40)   # MapConst: key and value property, count, pairs to EndMapConst
         elif op == 0x38: n.val = s.u8(); k.append(s.node())          # PrimitiveCast: the cast, then its operand
         elif op == 0x20:                                             # ObjectConst: the object by bare name
             p = s.ptr().split(':', 1)[-1]
@@ -988,11 +990,23 @@ def view_member(m, name):
     return None
 
 
+def _insert(arr, v, i):
+    """Array_Insert (KismetArrayLibrary.cpp GenericArray_Insert): an index outside [0, Num] inserts nothing."""
+    if 0 <= i <= len(arr): arr.insert(i, v)
+
+
+def _remove_at(arr, i):
+    """Array_Remove, the Remove Index node (GenericArray_Remove): an index outside the array removes nothing."""
+    if 0 <= i < len(arr): del arr[i]
+
+
 CONTAINERS = {
     'Array_Length': lambda ev, store, a: len(_made(ev, store, a[0], [])),
     'Map_Length': lambda ev, store, a: len(_made(ev, store, a[0], {})),
     'Set_Length': lambda ev, store, a: len(_made(ev, store, a[0], [])),
     'Array_Add': lambda ev, store, a: (_made(ev, store, a[0], []).append(copy.deepcopy(ev(a[1]))), len(ev(a[0])) - 1)[1],
+    'Array_Insert': lambda ev, store, a: _insert(_made(ev, store, a[0], []), copy.deepcopy(ev(a[1])), ev(a[2])),
+    'Array_Remove': lambda ev, store, a: _remove_at(_made(ev, store, a[0], []), ev(a[1])),
     'Array_Get': lambda ev, store, a: store(a[2], _get(ev(a[0]) or [], ev(a[1]))),
     'Array_Append': _append,
     'Set_Union': _union,
@@ -1084,6 +1098,11 @@ def run(base, function, self_vars=None, **parms):
             return env.get(n.val, 0)
         if o == 1: return self_vars.get(n.val, 0)
         if o in (0x1D, 0x1E, 0x24, 0x2C, 0x35, 0x21): return n.val
+        if o == 0x65: return [ev(x) for x in n.kids]                   # ArrayConst: a fresh array of its elements
+        if o == 0x3F:                                                # MapConst: a fresh map, each pair Added
+            v, e = {}, [ev(x) for x in n.kids]
+            for k, x in zip(e[::2], e[1::2]): _map_add(v, k, x)
+            return v
         if o == 0x37: return n.val                                   # P5's: a double; the LWC struct consts a dict
         if o == 0x11: return n.val[1]                                 # EX_BitFieldConst: the uint8 value of a native bitfield bool
         if o in (0x22, 0x23, 0x2B, 0x41): return copy.deepcopy(n.val)
