@@ -1,6 +1,6 @@
 """S40: the 5.6 tag grammar of what assetgen writes for a UE5 target, read back with invariants.Package. Compiles
-BpMods/RC/TagsRc.cpp against RC's UeApi (RC_UEAPI, a folder named UeApi made by genueapi on the RC dump) with the
-assetgen in ASSETGEN_EXE; skipped where either is missing."""
+BpMods/RC/TagsRc.cpp against RC's UeApi (RC_UEAPI, a folder named UeApi made by genueapi on the RC dump; rcbuild.API
+has the fallbacks) with the assetgen in ASSETGEN_EXE; skipped where either is missing."""
 import glob
 import os
 import shutil
@@ -11,26 +11,64 @@ import unittest
 
 import invariants
 import asgslot  # the machine-wide AssetGen queue
+from rcbuild import API, EXE, REPO, rc_build   # the RC compiles test_runvm_ue5 shares
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.normpath(os.path.join(HERE, '..', '..'))
-EXE = os.environ.get('ASSETGEN_EXE', os.path.join(REPO, 'x64', 'Release', 'assetgen.exe'))
-API = os.environ.get('RC_UEAPI', 'D:/tmp/s40rc/rcapi/UeApi')
+# The accepted one-class snippets, compiled together: one source per include set, each class body as its test wrote it
+# alone. B's set has no CoreUObject.h, which is itself checked, so A and B never share a source. Each class's package
+# came out the same alone and grouped (2026-12-10: exports, names, bodies and walk equal once the mod path is
+# normalized; a mod struct's GUID follows the mod path).
+HEAD_A = ['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"']
+GROUP_A = {
+    'ZeroColorRc': ['class ZeroColorRc : public UObject {', 'public:', '  FLinearColor Tint;',
+                    '  void Reset() { Tint = FLinearColor(); }', '};'],
+    'MineRc': ['struct FMine {', '  UE_STRUCT;', '  float A;', '  int32 B;', '};',
+               'class MineRc : public UObject {', 'public:',
+               '  int64 AddrOfB(FMine* P) { return (int64)&P->B; }', '};'],
+    'StickRc': ['class StickRc : public AActor {', 'public:', '  APlayerController* PC;', '  float Sum;',
+                '  void Read() {', '    float X = 0.0f, Y = 0.0f;',
+                '    PC->GetInputAnalogStickState(EControllerAnalogStick::CAS_LeftStick, X, Y);',
+                '    Sum = X + Y;', '  }', '};'],
+    'WcoFloatRc': ['class WcoFloatRc : public UObject {',
+                   'public:', '  void F(float D) { UGameplayStatics::SetGlobalTimeDilation(D * 0.5f); }', '};'],
+    # FloatArrayTests' native-to-native case, the one NativeArrRc that compiles
+    'NativeArrRc': ['class NativeArrRc : public UObject {', 'public:', '  FCustomPrimitiveData Cpd;',
+                    '  void F(UPrimitiveComponent* C) { C->SetCustomPrimitiveDataFloatArray(0, Cpd.Data); }', '};'],
+}
+HEAD_B = ['#include "UeApi/Types.h"', '#include "UeApi/Engine.h"', '#include "../include/Intrin.h"']
+GROUP_B = {
+    'FloatViewRc': ['class FloatViewRc : public UObject {', 'public:',
+                    '  float ReadAt(int64 A) { return __ReadFloat__(A); }', '};'],
+    'DoubleViewRc': ['class DoubleViewRc : public UObject {', 'public:',
+                     '  double ReadAt(int64 A) { return __ReadDouble__(A); }', '};'],
+}
+_groups = {}
+
+
+def in_group(name):
+    """(run, Package or None) for class `name`, out of its group's one compile (GROUP_A or GROUP_B), made on first use.
+    B's source sits beside a copy of AssetGen's include/ for Intrin.h."""
+    group, head, classes = ('RcGroupA', HEAD_A, GROUP_A) if name in GROUP_A else ('RcGroupB', HEAD_B, GROUP_B)
+    if group not in _groups:
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, 'src'))
+        if classes is GROUP_B: shutil.copytree(os.path.join(REPO, 'AssetGen', 'include'), os.path.join(out, 'include'))
+        src = os.path.join(out, 'src', group + '.cpp')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write(chr(10).join(head + ['UE_MOD_PACKAGE("/Game/_ElytrasMods/%s");' % group]
+                                 + [line for body in classes.values() for line in body] + ['']))
+        _groups[group] = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True), out
+    run, out = _groups[group]
+    found = glob.glob(os.path.join(out, 'out', '**', name + '.uasset'), recursive=True)
+    return run, invariants.Package(found[0][:-7]) if run.returncode == 0 and found else None
 
 
 @unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
 class TagTreeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.out = tempfile.mkdtemp()
-        # compiled from a copy: BpMods/RC's own UeApi/ (two tracked headers) would shadow the generated one
-        src = os.path.join(cls.out, 'src', 'TagsRc.cpp')
-        os.makedirs(os.path.dirname(src))
-        shutil.copy(os.path.join(REPO, 'BpMods', 'RC', 'TagsRc.cpp'), src)
-        run = asgslot.run([EXE, 'compile', src, API, os.path.join(cls.out, 'out')],
-                             capture_output=True, text=True)
+        run, cls.folder = rc_build('TagsRc')
         assert run.returncode == 0, run.stdout + run.stderr
-        base = glob.glob(os.path.join(cls.out, 'out', '**', 'TagsRc.uasset'), recursive=True)[0][:-len('.uasset')]
+        base = glob.glob(os.path.join(cls.folder, '**', 'TagsRc.uasset'), recursive=True)[0][:-len('.uasset')]
         cls.pkg = invariants.Package(base)
         cdo = cls.pkg.find('Default__TagsRc_C') or cls.pkg.find('Default__TagsRc')
         cls.tags = {t['name']: t for t in cls.pkg.tags(cdo)}
@@ -51,7 +89,7 @@ class TagTreeTests(unittest.TestCase):
             for pkg, name in re.findall(r'UE_CLASS\("(/Script/[^"]+)", "([^"]+)"\)', __import__('pathlib').Path(h).read_text(encoding='utf-8-sig')):
                 module[name] = pkg
         bad = []
-        for base in glob.glob(os.path.join(self.out, 'out', '**', '*.uasset'), recursive=True):
+        for base in glob.glob(os.path.join(self.folder, '**', '*.uasset'), recursive=True):
             pkg = invariants.Package(base[:-len('.uasset')])
             for im in pkg.imports:
                 outer = pkg.imports[-im['outer'] - 1]['name'] if im['outer'] < 0 else None
@@ -86,13 +124,9 @@ class TagTreeTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
 class FloatRefTests(unittest.TestCase):
     def test_float_ref_goes_through_a_four_byte_temp(self):
-        out = tempfile.mkdtemp()
-        src = os.path.join(out, 'src', 'FloatRefRc.cpp')
-        os.makedirs(os.path.dirname(src))
-        shutil.copy(os.path.join(REPO, 'BpMods', 'RC', 'FloatRefRc.cpp'), src)
-        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run, folder = rc_build('FloatRefRc')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'FloatRefRc.uasset'), recursive=True)[0][:-7])
+        pkg = invariants.Package(glob.glob(os.path.join(folder, '**', 'FloatRefRc.uasset'), recursive=True)[0][:-7])
         fn = pkg.find('Sum')
         st = pkg.struct(fn)
         self.assertIn('FloatProperty', [p.type for p in st.props])          # the 4-byte temps
@@ -104,20 +138,9 @@ class FloatRefTests(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
 class FloatViewTests(unittest.TestCase):
-    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/Engine.h"', '#include "../include/Intrin.h"',
-                         'UE_MOD_PACKAGE("/Game/_ElytrasMods/FloatViewRc");',
-                         'class FloatViewRc : public UObject {', 'public:',
-                         '  float ReadAt(int64 A) { return __ReadFloat__(A); }', '};', ''])
-
     def test_float_read_through_an_address_is_widened(self):
-        out = tempfile.mkdtemp()
-        os.makedirs(os.path.join(out, 'src'))
-        shutil.copytree(os.path.join(REPO, 'AssetGen', 'include'), os.path.join(out, 'include'))
-        src = os.path.join(out, 'src', 'FloatViewRc.cpp')
-        open(src, 'w').write(self.SOURCE)
-        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run, pkg = in_group('FloatViewRc')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'FloatViewRc.uasset'), recursive=True)[0][:-7])
         fn = pkg.find('ReadAt')
         called = {pkg.path(op[1]).split(':')[-1] for n in pkg.script(fn) for m in n.walk() for op in m.ops
                   if op[0] == 'obj' and op[1] < 0}
@@ -126,20 +149,10 @@ class FloatViewTests(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
 class ZeroStructTests(unittest.TestCase):
-    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
-                           'UE_MOD_PACKAGE("/Game/_ElytrasMods/ZeroColorRc");',
-                           'class ZeroColorRc : public UObject {', 'public:', '  FLinearColor Tint;',
-                           '  void Reset() { Tint = FLinearColor(); }', '};', ''])
-
     def test_a_native_structs_zero_writes_its_floats_as_four_bytes(self):
         # FLinearColor's R/G/B/A are 4-byte FloatProperties: an EX_DoubleConst steps 8 bytes into each, past the struct's end
-        out = tempfile.mkdtemp()
-        os.makedirs(os.path.join(out, 'src'))
-        src = os.path.join(out, 'src', 'ZeroColorRc.cpp')
-        open(src, 'w').write(self.SOURCE)
-        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run, pkg = in_group('ZeroColorRc')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'ZeroColorRc.uasset'), recursive=True)[0][:-7])
         ops = [m.op for n in pkg.script(pkg.find('Reset')) for m in n.walk()]
         self.assertNotIn(0x37, ops)                         # EX_DoubleConst
         self.assertEqual(ops.count(0x1E), 4, ops)           # EX_FloatConst, one per member
@@ -147,21 +160,10 @@ class ZeroStructTests(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
 class ModStructOffsetTests(unittest.TestCase):
-    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
-                           'UE_MOD_PACKAGE("/Game/_ElytrasMods/MineRc");',
-                           'struct FMine {', '  UE_STRUCT;', '  float A;', '  int32 B;', '};',
-                           'class MineRc : public UObject {', 'public:',
-                           '  int64 AddrOfB(FMine* P) { return (int64)&P->B; }', '};', ''])
-
     def test_a_member_after_a_mod_structs_float_sits_past_its_double(self):
         # a mod struct's float is an 8-byte DoubleProperty on UE5, so B is 8 bytes in, as StructLayout lays it out
-        out = tempfile.mkdtemp()
-        os.makedirs(os.path.join(out, 'src'))
-        src = os.path.join(out, 'src', 'MineRc.cpp')
-        open(src, 'w').write(self.SOURCE)
-        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run, pkg = in_group('MineRc')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'MineRc.uasset'), recursive=True)[0][:-7])
         fn = pkg.find('AddrOfB')
         offsets = [struct.unpack_from('<q', pkg.blob(fn), m.disk + 1)[0] for n in pkg.script(fn) for m in n.walk()
                    if m.op == 0x35]                         # EX_Int64Const: P + the member's offset
@@ -170,22 +172,10 @@ class ModStructOffsetTests(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
 class FloatRefOnObjectTests(unittest.TestCase):
-    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
-                           'UE_MOD_PACKAGE("/Game/_ElytrasMods/StickRc");',
-                           'class StickRc : public AActor {', 'public:', '  APlayerController* PC;', '  float Sum;',
-                           '  void Read() {', '    float X = 0.0f, Y = 0.0f;',
-                           '    PC->GetInputAnalogStickState(EControllerAnalogStick::CAS_LeftStick, X, Y);',
-                           '    Sum = X + Y;', '  }', '};', ''])
-
     def test_a_native_float_ref_call_on_another_object_runs_on_it(self):
         # the call goes through 4-byte temps in a block of its own; the call in it still runs on PC, not on this actor
-        out = tempfile.mkdtemp()
-        os.makedirs(os.path.join(out, 'src'))
-        src = os.path.join(out, 'src', 'StickRc.cpp')
-        open(src, 'w').write(self.SOURCE)
-        run = asgslot.run([EXE, 'compile', src, API, os.path.join(out, 'out')], capture_output=True, text=True)
+        run, pkg = in_group('StickRc')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        pkg = invariants.Package(glob.glob(os.path.join(out, 'out', '**', 'StickRc.uasset'), recursive=True)[0][:-7])
         calls = [on for n in pkg.script(pkg.find('Read')) for m, on in n.on_self() for op in m.ops
                  if op[0] == 'obj' and op[1] < 0 and pkg.path(op[1]).split(':')[-1] == 'GetInputAnalogStickState']
         self.assertEqual(calls, [False])                    # one call, inside an EX_Context of PC
@@ -284,17 +274,14 @@ class FloatArrayTests(unittest.TestCase):
             run, _ = build(body, ['#include "UeApi/Niagara.h"'])
             self.assertNotEqual(run.returncode, 0, body)
             self.assertIn('returns a native TArray<float>', run.stdout + run.stderr, body)
-        # native to native: both hold 4-byte floats, so the member goes in as it is
-        run, pkg = build('void F(UPrimitiveComponent* C) { C->SetCustomPrimitiveDataFloatArray(0, Cpd.Data); }')
+        # native to native: both hold 4-byte floats, so the member goes in as it is (GROUP_A's NativeArrRc)
+        run, pkg = in_group('NativeArrRc')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('SetCustomPrimitiveDataFloatArray', called(pkg, 'F'))
 
     def test_a_float_argument_without_the_world_context_is_narrowed(self):
         # SetGlobalTimeDilation(float) is genueapi's overload without the world context: its float is still 4 bytes
-        src = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/CoreUObject.h"', '#include "UeApi/Engine.h"',
-                            'UE_MOD_PACKAGE("/Game/_ElytrasMods/WcoFloatRc");', 'class WcoFloatRc : public UObject {',
-                            'public:', '  void F(float D) { UGameplayStatics::SetGlobalTimeDilation(D * 0.5f); }', '};', ''])
-        run, pkg = compile_rc('WcoFloatRc', src)
+        run, pkg = in_group('WcoFloatRc')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('Conv_DoubleToFloat', called(pkg, 'F'))
 
@@ -317,15 +304,10 @@ class FloatArrayTests(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists(EXE) and os.path.isdir(API), 'needs assetgen.exe and an RC UeApi')
 class ReadDoubleTests(unittest.TestCase):
-    SOURCE = chr(10).join(['#include "UeApi/Types.h"', '#include "UeApi/Engine.h"', '#include "../include/Intrin.h"',
-                           'UE_MOD_PACKAGE("/Game/_ElytrasMods/DoubleViewRc");',
-                           'class DoubleViewRc : public UObject {', 'public:',
-                           '  double ReadAt(int64 A) { return __ReadDouble__(A); }', '};', ''])
-
     def test_a_double_read_is_eight_bytes_into_a_double_with_no_conversion(self):
         # the int64 view's element (an 8-byte Int64Property copy) is stepped straight into the DoubleProperty return
         # value: the double's bits, which nothing widens or narrows. Its value in game is RC's to show (rcq).
-        run, pkg = compile_rc('DoubleViewRc', self.SOURCE, include=True)
+        run, pkg = in_group('DoubleViewRc')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         st = pkg.struct(pkg.find('ReadAt'))
         self.assertIn('DoubleProperty', [p.type for p in st.props if p.flags & invariants.CPF_ReturnParm])
