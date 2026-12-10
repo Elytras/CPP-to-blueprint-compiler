@@ -1,7 +1,8 @@
 """Two dumps of one game build give one UeApi: genueapi's last pass (like_reference) takes from the UeApi it replaces the
 spellings, method order and parameter tails Dumper-7 varies from run to run. The dump test regenerates the public SDK
-from both CL-169161 dumps where this machine has them: `python test_genueapi_stable.py` from here, about 3 minutes,
-most of it reading back two fresh UeApi folders past the on-access scanner."""
+from two dumps of one build, named by GENUEAPI_DUMPS (two paths joined by `;`) and GENUEAPI_SDK (the UeApi made from
+the first): `python test_genueapi_stable.py` from here, about 3 minutes, most of it reading back two fresh UeApi folders
+past the on-access scanner. Without them only the made-up example runs."""
 import os
 import subprocess
 import sys
@@ -12,8 +13,8 @@ from unittest.mock import patch
 import genueapi
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SDK = "D:/Repos/DrgCppSdk/UeApi"            # generated from the _OLD dump
-DUMPS = ("C:/Dumper-7/4.27.2-169161+main-FSD_OLD", "D:/tmp/dumps-vanilla-1210/4.27.2-169161+main-FSD")
+SDK = os.environ.get("GENUEAPI_SDK", "")                                   # generated from the first dump
+DUMPS = tuple(d for d in os.environ.get("GENUEAPI_DUMPS", "").split(";") if d)
 # What differs between the two dumps' live objects, not their spellings: the fresh run's BP_GameInstance CDO had no
 # FSDSendToURL subobject. With --game (the cooked extract) both have it.
 LIVE_STATE = {"Game/UBP_GameInstance.h"}
@@ -61,7 +62,7 @@ class LikeReference(unittest.TestCase):
             self.assertEqual(genueapi.read_tree(out), LIKE)
 
 
-@unittest.skipUnless(all(os.path.isdir(d) for d in DUMPS + (SDK,)), "needs both CL-169161 dumps and the public SDK")
+@unittest.skipUnless(len(DUMPS) == 2 and all(os.path.isdir(d) for d in DUMPS + (SDK,)), "needs GENUEAPI_DUMPS and GENUEAPI_SDK")
 class TwoDumps(unittest.TestCase):
     def test_both_dumps_regenerate_the_public_sdk(self):
         with tempfile.TemporaryDirectory() as tmp:
