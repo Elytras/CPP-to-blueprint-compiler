@@ -18,13 +18,7 @@ import unittest
 
 import runscript
 import runvm
-import asgslot  # the machine-wide AssetGen queue
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.normpath(os.path.join(HERE, '..', '..'))
-EXE = os.environ.get('ASSETGEN_EXE', os.path.join(REPO, 'x64', 'Release', 'assetgen.exe'))
-API = os.environ.get('RC_UEAPI') or next((d for d in ('D:/tmp/s40rc/rcapi/UeApi', os.path.join(REPO, 'BpMods', 'RC', 'UeApi'))
-                                          if os.path.exists(os.path.join(d, 'Engine.h'))), '')
+from rcbuild import API, EXE, REPO, rc_build   # the RC compiles test_ue5_tags shares
 JOBS = os.path.join(REPO, 'tools', 'rcq-jobs')
 MODS = ('HelloRc', 'MathRc', 'FloatRefRc', 'TagsRc')
 CONTROL = 99        # cases-rc.json's controls: a wrong answer on purpose, which RC reported as a FAIL
@@ -101,22 +95,12 @@ class EngineTests(unittest.TestCase):
 class RcOracleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.out = tempfile.mkdtemp()
         cls.base = {}
         for mod in MODS:
-            # compiled from a copy: BpMods/RC's own UeApi/ (two tracked headers) would shadow a generated one elsewhere;
             # each mod's package lands in a Content tree, where Package.resolve finds TagsRc's struct and enum
-            src = os.path.join(cls.out, 'src', mod + '.cpp')
-            os.makedirs(os.path.dirname(src), exist_ok=True)
-            shutil.copy(os.path.join(REPO, 'BpMods', 'RC', mod + '.cpp'), src)
-            folder = os.path.join(cls.out, 'RogueCore', 'Content', '_ElytrasMods', mod)
-            run = asgslot.run([EXE, 'compile', src, API, folder], capture_output=True, text=True)
+            run, folder = rc_build(mod)
             assert run.returncode == 0, run.stdout + run.stderr
             cls.base[mod] = os.path.join(folder, mod)
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.out, ignore_errors=True)
 
     def test_the_packages_are_5_6_ones(self):
         self.assertTrue(all(runscript.ue5_of(b) for b in self.base.values()))

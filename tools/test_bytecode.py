@@ -689,9 +689,15 @@ def asset(mod):
     return os.path.join(ROOT, mod, 'FSD', 'Content', '_ElytrasMods', mod, mod)
 
 
+def single(cls):
+    """A class of tests/Singles.cpp, the classes once compiled one mod each: its package's base path. `cls` is its
+    path under the mod, PqOuter/PqUser for a class in a namespace."""
+    return os.path.join(ROOT, 'Singles', 'FSD', 'Content', '_ElytrasMods', 'Singles', *cls.split('/'))
+
+
 def refused(mod, body, why, top='', base='AActor', after=''):
     """A mod (the class body given, `top` before the class, which derives from `base`, `after` after it) the compiler
-    must refuse, saying why."""
+    must refuse, saying why (a tuple: each of its parts)."""
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         src = os.path.join(tmp, mod + '.cpp')
@@ -699,7 +705,8 @@ def refused(mod, body, why, top='', base='AActor', after=''):
             f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s'
                     'class %s : public %s {\npublic:\n%s};\n%s' % (mod, top, mod, base, body, after))
         proc = assetgen_compile([src, UEAPI, tmp])
-        assert proc.returncode != 0 and why in proc.stdout, (mod, proc.stdout)
+        assert proc.returncode != 0 and all(w in proc.stdout for w in (why if isinstance(why, tuple) else (why,))), \
+            (mod, proc.stdout)
 
 
 # ---- Known gaps: what AssetGen does not do yet, as tests that fail today. A pending test has its mod in tests/pending;
@@ -749,6 +756,20 @@ def compile_edit(tmp, mod, src, game):
     os.makedirs(out)
     proc = assetgen_compile([path, UEAPI, out, '--game', game])
     return proc, os.path.join(tmp, 'FSD', 'Content')
+
+
+EDIT_TWINS = {}     # a suite_edit_cases mod: (the mod edits() compiled the same edit as, a kept copy of its Content folder)
+
+
+def keep_edit_twin(case, mod, tmp):
+    """edits() compiles five of suite_edit_cases' edits itself (FnLocal, FnKeep, FnAdd as FnEdit, RpcKeep as RpcEdit,
+    TypesPaths as PathEdit). Their sources differ only in declarations the patch never uses and the FSD.h include, and
+    write the same packages byte for byte (checked 2026-12-10), so edit_invariants_suite checks this copy rather than
+    compiling the edit again. GlobalFn is not one: its global's class is its own mod's, which the edit imports."""
+    kept = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, kept, True)
+    shutil.copytree(os.path.join(tmp, 'FSD', 'Content'), os.path.join(kept, 'FSD', 'Content'))     # edit_findings reads /FSD/Content/
+    EDIT_TWINS[case] = (mod, os.path.join(kept, 'FSD', 'Content'))
 
 
 def compile_to(src_text, mod, extra=()):
@@ -2603,22 +2624,17 @@ def inline_mixed_overloads():
     mods = {'MixShort': ('  int32 Get(int32 A) { return A + 7; }\n  inline int32 Get(int32 A, int32 B) { return A * B; }\n'
                          '  int32 CallShort(int32 V) { return Get(V); }\n};\n'),
             'MixLong': ('  int32 Get(int32 A, int32 B) { return A * B; }\n  int32 Get(int32 A);\n'
-                        '  int32 CallLong(int32 V) { return Get(V, 3); }\n};\ninline int32 MixLong::Get(int32 A) { return A + 1; }\n'),
-            'MixOk': ('  int32 Get(int32 A, int32 B) { return A * B; }\n  inline int32 Get(int32 A) { return A + 1; }\n'
-                      '  int32 Both(int32 V) { return Get(V) * 10 + Get(V, 2); }\n};\n')}
+                        '  int32 CallLong(int32 V) { return Get(V, 3); }\n};\ninline int32 MixLong::Get(int32 A) { return A + 1; }\n')}
     with tempfile.TemporaryDirectory() as tmp:
         for mod, body in mods.items():
             with open(os.path.join(tmp, mod + '.cpp'), 'w') as f:
                 f.write(head % (mod, mod) + body)
             proc = assetgen_compile([os.path.join(tmp, mod + '.cpp'), UEAPI, tmp])
-            if mod == 'MixOk':
-                assert proc.returncode == 0, proc.stdout + proc.stderr
-                for v in (-3, 0, 5):
-                    proves('overloading.int32-get-int32-a-int32')
-                    assert run(os.path.join(tmp, mod), 'Both', V=v)[0] == (v + 1) * 10 + v * 2, v
-            else:
-                proves('overloading.inline-int32-get-int32-a')
-                assert proc.returncode != 0 and 'may not mix inline and non-inline' in proc.stdout, (mod, proc.stdout)
+            proves('overloading.inline-int32-get-int32-a')
+            assert proc.returncode != 0 and 'may not mix inline and non-inline' in proc.stdout, (mod, proc.stdout)
+    for v in (-3, 0, 5):        # MixOk, in tests/Singles.cpp
+        proves('overloading.int32-get-int32-a-int32')
+        assert run(single('MixOk'), 'Both', V=v)[0] == (v + 1) * 10 + v * 2, v
     print('ok  InlineTest: an overload set mixing inline and non-inline is refused where it would call no UFunction')
 
 
@@ -3092,7 +3108,9 @@ def final_calls():
     check('FinalTest', 'UseAround', lambda A: (A - 1) * 1000 + A + 1, [dict(A=a) for a in (-5, 0, 9)])
     check('FinalTest', 'UseKept', lambda V: (V + 1) * 10 + V * 2, [dict(V=v) for v in (-5, 0, 9)])
     check('FinalTest', 'UseTwice', lambda V: V * 2 + (V + 1) * 2, [dict(V=v) for v in (-5, 0, 9)])
-    reached = lambda fn: {name for name, op in calls_in(base, fn) if name in exports_of(base) and op == 0x46}
+    def reached(fn):
+        own = set(exports_of(base))      # one load a call, not one a call node
+        return {name for name, op in calls_in(base, fn) if op == 0x46 and name in own}
     proves('blueprint-classes.class-turret-final-public-aactor',
            'what-the-optimizer.bump-v',
            'calling-your-own.bump-by-2',
@@ -3165,13 +3183,16 @@ def final_as():
             f = dict(Counter=c)
             got = run(base, 'UseBump', self_vars=f, V=v)[0]
             assert got == (c + v) * 100 + c + 2 * v and f == dict(Counter=c + 2 * v), ('UseBump', c, v, got, f)
-    assert not [n for n, op in calls_in(base, 'UseBump') if n in exports_of(base)], calls_in(base, 'UseBump')
+    own = set(exports_of(base))
+    assert not [n for n, op in calls_in(base, 'UseBump') if n in own], calls_in(base, 'UseBump')
     # A call that stays a call - noinline, recursion - is bound to the base's own function (EX_LocalFinalFunction), as
     # a final class's is, and those functions are Final and not BlueprintEvent.
     fact = lambda v: 1 if v <= 1 else v * fact(v - 1)
     for v in (-2, 0, 5):
         assert run(base, 'UseKept', V=v)[0] == (v + 1) * 10 + v and run(base, 'Fact', V=v)[0] == fact(v), v
-    reached = lambda fn: {name for name, op in calls_in(base, fn) if name in exports_of(base) and op == 0x46}
+    def reached(fn):
+        own = set(exports_of(base))      # one load a call, not one a call node
+        return {name for name, op in calls_in(base, fn) if op == 0x46 and name in own}
     assert reached('UseKept') == {'Kept'} and reached('Fact') == {'Fact'}, (calls_in(base, 'UseKept'), calls_in(base, 'Fact'))
     flags = lambda fn: int(re.search(r'FunctionFlags (\S+)', dump('dumpstruct.py', base, export_index(base, fn))).group(1), 16)
     for fn in ('Bump', 'Kept', 'Fact'):
@@ -3936,30 +3957,12 @@ def native_struct_values():
     print('ok  a ColorMaterialInput value is refused, as a default and as a UE_STRUCT member')
 
 
-SOFT_PATHS_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/SoftPaths");
-struct FSoftHolder {
-  UE_STRUCT;
-  FSoftObjectPath Ref = FSoftObjectPath("/Game/A/B.B", "Sub");
-  FSoftClassPath Cls = FSoftClassPath("/Game/C/D.D_C", "");
-};
-class ASoftBox : public AActor {
-public:
-  FSoftObjectPath Path = FSoftObjectPath("/Game/E/F.F", "");
-  FSoftHolder Held;
-  FPerPlatformFloat Scale = FPerPlatformFloat(2.5f);
-  FPerPlatformInt Count = FPerPlatformInt(7);
-  FPerPlatformBool On = FPerPlatformBool(true);
-};
-'''
-
-
 def soft_path_values():
     """FSoftObjectPath / FSoftClassPath as a default and as a UE_STRUCT member: written in their own binary form,
     AssetPathName's FName then SubPathString's FString (FSoftObjectPath::Serialize), as the cook of a game asset has them."""
     import dumpexp, struct
-    tmp, out, _ = compile_to(SOFT_PATHS_SRC, 'SoftPaths')
     proves('struct-defaults.ref-fsoftobjectpath-game-a-b')
-    base = os.path.join(out, 'ASoftBox')
+    base = single('ASoftBox')
     cdo = dump('dumptags.py', base, exports_of(base).index('Default__ASoftBox_C'))
     names = dumpexp.load(base)[3]
     m = re.search(r'Path \[0\] StructProperty size=12 struct=SoftObjectPath: ([0-9a-f]+)', cdo)
@@ -3971,7 +3974,6 @@ def soft_path_values():
     for tag, want in (('Scale', struct.pack('<If', 1, 2.5)), ('Count', struct.pack('<Ii', 1, 7)), ('On', struct.pack('<II', 1, 1))):
         m = re.search(tag + r' \[0\] StructProperty size=8 struct=PerPlatform\w+: ([0-9a-f]+)', cdo)
         assert m and bytes.fromhex(m.group(1)) == want, (tag, m and m.group(1), cdo)
-    shutil.rmtree(tmp, ignore_errors=True)
     print('ok  a SoftObjectPath default is written in its own form (name, then sub-path), and a PerPlatform value as bCooked + Default')
 
 
@@ -4284,11 +4286,7 @@ def pointer_more():
     refused('AddrCurveMember', '  int64 Bad(FRuntimeCurveLinearColor *C) { return (int64)&C->ExternalCurve; }\n',
             "the address of FRuntimeCurveLinearColor::ExternalCurve: FRuntimeCurveLinearColor's reflected members take")
     # FHitResult's do add up once its three weak members are in UeApi: Distance is at 0x8 (Engine_structs.hpp).
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/AddrHitMember");\n'
-                             'class AddrHitMember : public AActor {\npublic:\n'
-                             '  int64 Good(FHitResult *H) { return (int64)&H->Distance; }\n};\n', 'AddrHitMember')
-    assert run(os.path.join(out, 'AddrHitMember'), 'Good', H=4096)[0] == 4104
-    shutil.rmtree(tmp, ignore_errors=True)
+    assert run(single('AddrHitMember'), 'Good', H=4096)[0] == 4104
     proves('parameters-and-return.const-fstring-name-return-names')
     assert 'PointerMore::FirstOf returns const int32&: a Blueprint function returns a copy' in LOGS['PointerMore']
     print('ok  PointerMore: whole structs, 16-bit values and doubles through a pointer, struct member addresses, '
@@ -4315,18 +4313,10 @@ def ref_return_on_peer():
     Peer), as `Peer->Slot(1)` says, not on self. The address is a TArray element, which runscript's memory does not
     hold, so what is checked is where the call runs."""
     import invariants
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/RefPeer");\n'
-                             'class RefPeer : public AActor {\npublic:\n  TArray<int32> Slots;\n  RefPeer* Peer;\n'
-                             '  int32 &Slot(int32 I) { return Slots[I]; }\n'
-                             '  int32 ReadPeer() { return Peer->Slot(1); }\n'
-                             '  void WritePeer() { Peer->Slot(1) = 7; }\n};\n', 'RefPeer')
-    try:
-        pkg = invariants.Package(os.path.join(out, 'RefPeer'))
-        for fn in ('ReadPeer', 'WritePeer'):
-            calls = [on for n in pkg.script(pkg.find(fn)) for m, on in n.on_self() if ('name', 'Slot') in m.ops]
-            assert calls == [False], (fn, calls)            # one call of Slot, inside the context
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    pkg = invariants.Package(single('RefPeer'))
+    for fn in ('ReadPeer', 'WritePeer'):
+        calls = [on for n in pkg.script(pkg.find(fn)) for m, on in n.on_self() if ('name', 'Slot') in m.ops]
+        assert calls == [False], (fn, calls)            # one call of Slot, inside the context
     print('ok  RefPeer: a reference return called on another object runs on that object')
 
 
@@ -4983,21 +4973,36 @@ def api_stub():
     print('ok  NameTest: the API stub carries UE_CATEGORY, UE_TOOLTIP, UE_KEYWORDS, access and purity, and leaves a private field out')
 
 
+API_STUBS = []
+
+
+def api_stubs():
+    """The --api stub folder of ApiStubs (FMyStats and StatsApi, FWrap and WrapApi), compiled on first use and kept to the
+    run's end: each class's stub is checked alone by its own test."""
+    if not API_STUBS:
+        tmp = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, 'ApiStubs.cpp')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/ApiStubs");\n'
+                    'struct FMyStats {\n  UE_STRUCT;\n  TSubclassOf<AActor> Cls;\n  FVector Where;\n  UTexture2D* Icon;\n};\n'
+                    'class StatsApi : public AActor {\npublic:\n  FMyStats Stats;\n};\n'
+                    'struct FWrap {\n  UE_STRUCT;\n  TArray<bool> Values;\n};\n'
+                    'class WrapApi : public AActor {\npublic:\n  TMap<FName, FWrap> Map;\n  FWrap Single;\n'
+                    '  int32 Plain;\n};\n')
+        for d in ('cooked', 'api'): os.makedirs(os.path.join(tmp, d))
+        proc = assetgen_compile([src, UEAPI, os.path.join(tmp, 'cooked'), '--api', os.path.join(tmp, 'api')])
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        API_STUBS.append(os.path.join(tmp, 'api'))
+    return API_STUBS[0]
+
+
 def api_stub_struct_types():
     """A UE_STRUCT's API stub writes its compiled members itself, so each member's PropertyClass, MetaClass and Struct
     name that stub's own imports, not the cooked package's rows at the same index: a StructProperty naming a class
     crashes the editor's FStructProperty::LinkInternal."""
-    import struct, tempfile, dumptags
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'StatsApi.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/StatsApi");\n'
-                    'struct FMyStats {\n  UE_STRUCT;\n  TSubclassOf<AActor> Cls;\n  FVector Where;\n  UTexture2D* Icon;\n};\n'
-                    'class StatsApi : public AActor {\npublic:\n  FMyStats Stats;\n};\n')
-        for d in ('cooked', 'api'): os.makedirs(os.path.join(tmp, d))
-        proc = assetgen_compile([src, UEAPI, os.path.join(tmp, 'cooked'), '--api', os.path.join(tmp, 'api')])
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        ua, ue, total, names, imports, exports = dumpexp.load(os.path.join(tmp, 'api', 'FMyStats'))
+    import struct, dumptags
+    ua, ue, total, names, imports, exports = dumpexp.load(os.path.join(api_stubs(), 'FMyStats'))
     e = next(x for x in exports if x['name'] == 'FMyStats')
     blob = ue[e['off'] - total: e['off'] - total + e['size']]
     # The tags (EditorData, Guid), then UStruct's body: a bool, SuperStruct, Children, then ChildProperties, each an
@@ -5022,18 +5027,8 @@ def api_stub_map_value():
     """A class stub's map variable whose value is a struct is also a compiled property of the stub's generated class,
     naming the struct: linking that property is what preloads the struct when the stub is opened before it. The
     editor preloads a variable's own type (Single) unasked, so that one stays out of the class."""
-    import struct, tempfile
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'WrapApi.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/WrapApi");\n'
-                    'struct FWrap {\n  UE_STRUCT;\n  TArray<bool> Values;\n};\n'
-                    'class WrapApi : public AActor {\npublic:\n  TMap<FName, FWrap> Map;\n  FWrap Single;\n'
-                    '  int32 Plain;\n};\n')
-        for d in ('cooked', 'api'): os.makedirs(os.path.join(tmp, d))
-        proc = assetgen_compile([src, UEAPI, os.path.join(tmp, 'cooked'), '--api', os.path.join(tmp, 'api')])
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        ua, ue, total, names, imports, exports = dumpexp.load(os.path.join(tmp, 'api', 'WrapApi'))
+    import struct
+    ua, ue, total, names, imports, exports = dumpexp.load(os.path.join(api_stubs(), 'WrapApi'))
     proves('methods-as-blueprint.generate-api-map-value')
     e = next(x for x in exports if x['name'] == 'WrapApi_C')
     blob = ue[e['off'] - total: e['off'] - total + e['size']]
@@ -5438,30 +5433,21 @@ def ctor_class_assets():
     UeApi header declares a constructor (FRuntimeFloatCurve), the rest kept as the value already there; the braced and
     UE_KEEP spellings, refused over a game class's value, name it."""
     import invariants
-    mod = '/Game/_ElytrasMods/CtorAsset/'
-    tmp, out, log = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/CtorAsset");\n'
-                               'UE_FLOAT_CURVE(Dens, (0, 0), (1, 1));\n'
-                               'class UCeiling : public UDebrisPositioning {\npublic:\n'
-                               '  UCeiling() { MinVerticalAngle = 150.0f; InfluencerDensityCurve.ExternalCurve = &Dens; }\n};\n'
-                               'UCeiling DP_Ceiling = {};\n'
-                               'UEnemyDescriptor ED_Ceiling = {.Positioning = &DP_Ceiling};\n'
-                               'UE_ASSET_DEFAULTS(UDebrisPositioning, DP_Size) { InfluencerSizeCurve.ExternalCurve = &Dens; }\n',
-                               'CtorAsset')
+    mod = '/Game/_ElytrasMods/Singles/'       # tests/Singles.cpp
     proves('declaring-data-assets.class-uceiling-public-udebrispositioning')
-    asset = invariants.Package(os.path.join(out, 'DP_Ceiling'))
+    asset = invariants.Package(single('DP_Ceiling'))
     assert [e['name'] for e in asset.exports] == ['DP_Ceiling'] and asset.class_of(1) == 'UCeiling_C', asset.exports
     assert tag_values(asset, 0, asset.tags(0)) == {}, asset.tags(0)
-    ed = invariants.Package(os.path.join(out, 'ED_Ceiling'))
+    ed = invariants.Package(single('ED_Ceiling'))
     assert tag_values(ed, 0, ed.tags(0)) == {'Positioning': mod + 'DP_Ceiling.DP_Ceiling'}, ed.tags(0)
     proves('declaring-data-assets.influencerdensitycurve-externalcurve')
-    cls = invariants.Package(os.path.join(out, 'UCeiling'))
+    cls = invariants.Package(single('UCeiling'))
     cdo = next(i for i, e in enumerate(cls.exports) if e['name'] == 'Default__UCeiling_C')
     assert tag_values(cls, cdo, cls.tags(cdo)) == {'MinVerticalAngle': 150.0,
                                                    'InfluencerDensityCurve': {'ExternalCurve': mod + 'Dens.Dens'}}, cls.tags(cdo)
-    size = invariants.Package(os.path.join(out, 'DP_Size'))
+    size = invariants.Package(single('DP_Size'))
     assert tag_values(size, 0, size.tags(0)) == {'InfluencerSizeCurve': {'ExternalCurve': mod + 'Dens.Dens'}}, size.tags(0)
     for p in (asset, ed, cls, size): keeps_invariants(p.base)
-    shutil.rmtree(tmp, ignore_errors=True)
     proves('declaring-data-assets.influencerdensitycurve-externalcurve')
     curve = '#include "UeApi/Engine.h"\nUE_FLOAT_CURVE(Dens, (0, 0), (1, 1));\n'
     refused('CtorKeep', '  CtorKeep() { InfluencerDensityCurve = FRuntimeFloatCurve(UE_KEEP, &Dens); }\n',
@@ -6206,14 +6192,8 @@ def anim_blueprints():
         invariants.Package(os.path.join(folder, 'AnimBlueprint'))))
     assert actor['AnimClass'] == '/Game/_ElytrasMods/AnimBlueprint/ABP_Critter.ABP_Critter_C', actor
     proves('anim-blueprints.ue-class-in-other')
-    tmp, out, _ = compile_to('#include "UeApi/Types.h"\n#include "UeApi/Engine.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/AnimUser");\n'
-                             'class ABP_Other : public UAnimInstance {\npublic:\n  UE_CLASS_IN("/Game/_MyMods/Critters");\n'
-                             '  UE_SKELETON("/Game/_MyMods/Critter/SK_Critter_Skeleton");\n};\n'
-                             'class AnimUser : public AActor {\npublic:\n  UE_COMPONENT(USkeletalMeshComponent, Mesh);\n'
-                             '  UE_DEFAULTS { Mesh->AnimClass = ABP_Other::StaticClass(); }\n};\n', 'AnimUser')
-    kinds = dict(import_paths(os.path.join(out, 'AnimUser'), classes=True))
+    kinds = dict(import_paths(single('AnimUser'), classes=True))      # tests/Singles.cpp
     assert kinds['/Game/_MyMods/Critters/ABP_Other.ABP_Other_C'] == '/Script/Engine.AnimBlueprintGeneratedClass', kinds
-    shutil.rmtree(tmp)
     print('ok  AnimBlueprint: nodes, links, a baked state machine and its rules, and a mesh that plays it')
 
 
@@ -6769,13 +6749,13 @@ def edits():
            'replacing-a-game.a-method-the-blueprint-does',
            'replacing-a-game.a-method-whose-parameters-differ',
            'replacing-a-game.a-method-that-the-sdk')
-    for body, why, ticks, new in (
+    for k, (body, why, ticks, new) in enumerate((
             ('void ReceiveBeginPlay() { int32 Step = 5; Ticks = Ticks + Step; }', None, 6, []),
             ('void ReceiveBeginPlay() { CompTest::ReceiveBeginPlay(); Ticks = Ticks + 5; }', None, 7, ['ReceiveBeginPlay__Vanilla']),
             ('void ReceiveBeginPlay() { Ticks = Twice(Ticks) + 5; }\n  int32 Twice(int32 X) { return X * 2; }\n'
              '  void ReceiveTick(float DeltaSeconds) { Ticks = Ticks + 1; }', None, 7, ['Twice', 'ReceiveTick']),
             ('void Nope() { Ticks = 1; }', 'has no function of that name of its own', 0, []),
-            ('void ReceiveBeginPlay(int32 X) { Ticks = X; }', 'are not the game function\'s', 0, [])):
+            ('void ReceiveBeginPlay(int32 X) { Ticks = X; }', 'are not the game function\'s', 0, []))):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'FnEdit.cpp')
             with open(path, 'w', encoding='utf-8') as f:
@@ -6787,6 +6767,7 @@ def edits():
                 assert proc.returncode != 0 and why in proc.stdout, (body, proc.stdout)
                 continue
             assert proc.returncode == 0, proc.stdout + proc.stderr
+            keep_edit_twin(('FnLocal', 'FnKeep', 'FnAdd')[k], 'FnEdit', tmp)
             a = os.path.join(comp_game, '_ElytrasMods', 'CompTest', 'CompTest')
             b = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'CompTest', 'CompTest')
             for base, want in ((a, 2), (b, ticks)):
@@ -6837,6 +6818,7 @@ def edits():
         os.makedirs(out)
         proc = assetgen_compile([path, UEAPI, out, '--game', os.path.join(ROOT, 'ReplTest', 'FSD', 'Content')])
         assert proc.returncode == 0, proc.stdout + proc.stderr
+        keep_edit_twin('RpcKeep', 'RpcEdit', tmp)
         b = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'ReplTest', 'ReplTest')
         me = {}
         run(b, 'ClientPing', self_vars=me, Seq=5)
@@ -6929,6 +6911,7 @@ def path_edits():
                 assert proc.returncode != 0 and why in proc.stdout, (body, proc.stdout)
                 continue
             assert proc.returncode == 0, proc.stdout + proc.stderr
+            keep_edit_twin('TypesPaths', 'PathEdit', tmp)
             b = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'TypesTest', 'TypesTest')
             assert points(b) == (1, 2, 3, 4, 50, 6) and spans(b) == [['1.0', '9.0'], ['3.0', '4.0']], (points(b), spans(b))
             la, lb = dumpexp.load(a), dumpexp.load(b)
@@ -7203,50 +7186,78 @@ interface_to_object()
 inherited_defaults()
 
 
-def inherited_defaults_other_mod():
-    """A default on a component that a parent in another mod's folder declares: the override record is keyed on the
-    node guid the owner cooked, ScsNodeGuid(class, component), as for a parent of the same mod."""
-    import dumptags
-    head = '#include "UeApi/Types.h"\n#include "UeApi/Engine.h"\n'
-    files = {
-        'Owner/Lamp.h': '#pragma once\n' + head + 'class AOwnLamp : public AActor {\npublic:\n'
-                        '  UE_COMPONENT(USceneComponent, Root);\n  UE_COMPONENT(UPointLightComponent, Lamp);\n'
-                        '  AOwnLamp() { Lamp->Intensity = 1000.0f; }\n};\n',
-        'Owner/Owner.cpp': '#include "Lamp.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/Owner");\n',
-        'User/User.cpp': '#include "../Owner/Lamp.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/User");\n'
-                         'class ADimLamp : public AOwnLamp {\npublic:\n  ADimLamp() { Lamp->Intensity = 250.0f; }\n};\n'}
-    with tempfile.TemporaryDirectory() as tmp:
+OWNER_USER = []
+
+
+def owner_user():
+    """Two mod folders, each compiled once on first use into out/<mod> of a folder kept to the run's end; returns
+    out(mod). Owner/ declares in its headers Lamp.h (inherited_defaults_other_mod's) and Shared.h (infer_meta's); User/
+    includes both, and cooks ADimLamp, AUser, ATwo and the Spawn namespace's types, nothing of Owner's."""
+    if not OWNER_USER:
+        tmp = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, tmp, True)
+        head = '#include "UeApi/Types.h"\n#include "UeApi/Engine.h"\n'
+        shead = '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\n'
+        files = {
+            'Owner/Lamp.h': '#pragma once\n' + head + 'class AOwnLamp : public AActor {\npublic:\n'
+                            '  UE_COMPONENT(USceneComponent, Root);\n  UE_COMPONENT(UPointLightComponent, Lamp);\n'
+                            '  AOwnLamp() { Lamp->Intensity = 1000.0f; }\n};\n',
+            'Owner/Shared.h': '#pragma once\n' + shead + 'struct FShared { int32 A; };\nenum class EShared : uint8 { One, Two };\n'
+                              'struct FMarked { UE_STRUCT; int32 B; };\nenum class EMarked : uint8 { X, Y };\nUE_ENUM(EMarked);\n'
+                              'class UShared : public UObject { public: FShared S; EShared E; FMarked M; EMarked K; };\n'
+                              'namespace Core { class UInit : public UObject { public: int32 A; };\n'
+                              'struct FPair { int32 A; }; enum class EKind : uint8 { One, Two };\n'
+                              'class UCoreUser : public UObject { public: FPair P; EKind K; }; }\n',
+            'Owner/Owner.cpp': '#include "Lamp.h"\n#include "Shared.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/Owner");\n',
+            'User/User.cpp': '#include "../Owner/Lamp.h"\n#include "../Owner/Shared.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/User");\n'
+                             'class ADimLamp : public AOwnLamp {\npublic:\n  ADimLamp() { Lamp->Intensity = 250.0f; }\n};\n'
+                             'class AUser : public AActor { FShared S; EShared E; FMarked M; EMarked K; UShared *D; };\n'
+                             'namespace Spawn { class UInit : public UObject { public: int32 B; };\n'
+                             'struct FPair { int32 B; }; enum class EKind : uint8 { Three, Four }; }\n'
+                             'class ATwo : public AActor { Core::UInit *Theirs; Spawn::UInit *Mine; Core::FPair TP; Spawn::FPair MP;\n'
+                             '  Core::EKind TK; Spawn::EKind MK; };\n'}
         for name, text in files.items():
             os.makedirs(os.path.join(tmp, os.path.dirname(name)), exist_ok=True)
             with open(os.path.join(tmp, name), 'w', encoding='utf-8') as f:
                 f.write(text)
-        out = lambda mod: os.path.join(tmp, 'out', mod)
         for mod in ('Owner', 'User'):
-            os.makedirs(out(mod))
-            proc = assetgen_compile([os.path.join(tmp, mod, mod + '.cpp'), UEAPI, out(mod)])
+            os.makedirs(os.path.join(tmp, 'out', mod))
+            proc = assetgen_compile([os.path.join(tmp, mod, mod + '.cpp'), UEAPI, os.path.join(tmp, 'out', mod)])
             assert proc.returncode == 0, proc.stdout + proc.stderr
-        cooked = lambda mod: sorted(glob.glob(os.path.join(out(mod), '**', '*.uasset'), recursive=True))
-        assert [os.path.basename(f) for f in cooked('User')] == ['ADimLamp.uasset'], cooked('User')
-        own, dim = (next(f[:-7] for f in cooked(m) if f.endswith(c + '.uasset')) for m, c in (('Owner', 'AOwnLamp'), ('User', 'ADimLamp')))
-        node = next(dump('dumptags.py', own, i) for i, e in enumerate(dumpexp.load(own)[5])
-                    if ref(own, e['cls']) == '/Script/Engine.SCS_Node'
-                    and 'InternalVariableName [0] NameProperty size=8: Lamp' in dump('dumptags.py', own, i))
-        lamp_guid = re.search(r'VariableGuid \[0\] StructProperty size=16 struct=Guid: (\w+)', node).group(1)
-        ua, ue, total, names, imports, exports = dumpexp.load(dim)
-        i, h = next((i, e) for i, e in enumerate(exports) if e['name'].startswith('InheritableComponentHandler'))
-        blob = ue[h['off'] - total: h['off'] - total + h['size']]
-        records = re.search(r'Records \[0\] ArrayProperty size=\d+ inner=StructProperty: (\w+)',
-                            dump('dumptags.py', dim, i)).group(1)
-        assert records.startswith('01000000'), records
-        rec = []
-        dumptags.tags(blob, blob.find(bytes.fromhex(records)) + 4, len(blob), names, 1, rec)
-        rec = '\n'.join(rec)
-        idx = lambda f: int(re.search(r'%s \[0\] ObjectProperty size=4: index (-?\d+)' % f, rec).group(1))
-        proves('components-a-parent.ue-class')
-        assert ref(dim, idx('OwnerClass')) == '/Game/_ElytrasMods/Owner/AOwnLamp.AOwnLamp_C', rec
-        assert 'SCSVariableName [0] NameProperty size=8: Lamp' in rec and 'struct=Guid: ' + lamp_guid in rec, (lamp_guid, rec)
-        t = next(j for j, e in enumerate(exports) if e['name'] == ref(dim, idx('ComponentTemplate')))
-        assert 'Intensity [0] FloatProperty size=4: 250.0' in dump('dumptags.py', dim, t), dump('dumptags.py', dim, t)
+        OWNER_USER.append(lambda mod: os.path.join(tmp, 'out', mod))
+    return OWNER_USER[0]
+
+
+def inherited_defaults_other_mod():
+    """A default on a component that a parent in another mod's folder declares: the override record is keyed on the
+    node guid the owner cooked, ScsNodeGuid(class, component), as for a parent of the same mod."""
+    import dumptags
+    # owner_user(): AOwnLamp in Owner/Lamp.h, ADimLamp in User/
+    out = owner_user()
+    cooked = lambda mod: sorted(glob.glob(os.path.join(out(mod), '**', '*.uasset'), recursive=True))
+    assert [os.path.relpath(f, out('User')).replace(os.sep, '/') for f in cooked('User')] == \
+        ['ADimLamp.uasset', 'ATwo.uasset', 'AUser.uasset', 'Spawn/EKind.uasset', 'Spawn/FPair.uasset',
+         'Spawn/UInit.uasset'], cooked('User')
+    own, dim = (next(f[:-7] for f in cooked(m) if f.endswith(c + '.uasset')) for m, c in (('Owner', 'AOwnLamp'), ('User', 'ADimLamp')))
+    node = next(dump('dumptags.py', own, i) for i, e in enumerate(dumpexp.load(own)[5])
+                if ref(own, e['cls']) == '/Script/Engine.SCS_Node'
+                and 'InternalVariableName [0] NameProperty size=8: Lamp' in dump('dumptags.py', own, i))
+    lamp_guid = re.search(r'VariableGuid \[0\] StructProperty size=16 struct=Guid: (\w+)', node).group(1)
+    ua, ue, total, names, imports, exports = dumpexp.load(dim)
+    i, h = next((i, e) for i, e in enumerate(exports) if e['name'].startswith('InheritableComponentHandler'))
+    blob = ue[h['off'] - total: h['off'] - total + h['size']]
+    records = re.search(r'Records \[0\] ArrayProperty size=\d+ inner=StructProperty: (\w+)',
+                        dump('dumptags.py', dim, i)).group(1)
+    assert records.startswith('01000000'), records
+    rec = []
+    dumptags.tags(blob, blob.find(bytes.fromhex(records)) + 4, len(blob), names, 1, rec)
+    rec = '\n'.join(rec)
+    idx = lambda f: int(re.search(r'%s \[0\] ObjectProperty size=4: index (-?\d+)' % f, rec).group(1))
+    proves('components-a-parent.ue-class')
+    assert ref(dim, idx('OwnerClass')) == '/Game/_ElytrasMods/Owner/AOwnLamp.AOwnLamp_C', rec
+    assert 'SCSVariableName [0] NameProperty size=8: Lamp' in rec and 'struct=Guid: ' + lamp_guid in rec, (lamp_guid, rec)
+    t = next(j for j, e in enumerate(exports) if e['name'] == ref(dim, idx('ComponentTemplate')))
+    assert 'Intensity [0] FloatProperty size=4: 250.0' in dump('dumptags.py', dim, t), dump('dumptags.py', dim, t)
     print('ok  a default on a component another mod\'s class declares: keyed on the node its owner cooked')
 
 
@@ -7398,16 +7409,9 @@ def template_instance_refusals():
             top='template <class T> class ATiHold : public AActor {\npublic:\n  T V;\n  T Get() { return V; }\n'
                 '  void ReceiveBeginPlay() { V = 1; }\n};\n')
     proves('templates.lambda-argument')
-    tmp, out, _log = compile_to('#include "UeApi/Types.h"\n#include "UeApi/Engine.h"\n'
-                                'UE_MOD_PACKAGE("/Game/_ElytrasMods/TiLambda");\n'
-                                'template <class F> int32 Apply(int32 V, F Fn) { return Fn(V) + 1; }\n'
-                                'class TiLambda : public AActor {\npublic:\n'
-                                '  int32 Use(int32 X) { return Apply(X, [&](int32 A) { return A * 2; }); }\n};\n', 'TiLambda')
-    try:
-        assert not os.path.exists(os.path.join(out, 'BPL_TiLambda.uasset'))      # expanded: no library function
-        assert VM(os.path.join(out, 'TiLambda')).call('Use', 5) == 11
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    lib = single('BPL_Singles')     # TiLambda is in tests/Singles.cpp; expanded: no library function
+    assert not os.path.exists(lib + '.uasset') or not any(e.startswith('Apply') for e in exports_of(lib)), exports_of(lib)
+    assert VM(single('TiLambda')).call('Use', 5) == 11
     print('ok  TemplateInst: a name two instantiations share, and a class template method C++ did not instantiate, are '
           'refused; a lambda argument keeps the template expanded')
 
@@ -7689,25 +7693,17 @@ def latent_on_object():
     context's expression, and its Linkage must still be the end of the statement: the function parks there, and the code
     after the call runs on the resume, reading the reference parameters the action filled in its frame. A Linkage left
     at 0 ran straight on, then resumed at the ubergraph's computed jump, which jumps to itself."""
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/LatentPeer");\n'
-                             'class LatentPeer : public AActor {\npublic:\n  UDeepPathfinderMovement* Mover;\n'
-                             '  int32 Stage;\n  FVector At;\n  void Seek() {\n    bool Ok = false;\n    FVector Where;\n'
-                             '    Stage = 1;\n    Mover->FindNearestPathfinderPoint_Async(At, 500.0f, Ok, Where);\n'
-                             '    Stage = Ok ? 2 : 3;\n  }\n};\n', 'LatentPeer')
-    try:
-        mover = Obj('DeepPathfinderMovement')
-        vm = VM(os.path.join(out, 'LatentPeer'), {'FindNearestPathfinderPoint_Async': latent_call}, Mover=mover, Stage=0, At={})
-        vm.call('Seek')
-        [(fn, _, info, _)] = vm.latent
-        assert ('FindNearestPathfinderPoint_Async', mover) in [l[:2] for l in vm.log], vm.log
-        assert vm.self.vars['Stage'] == 1 and info[0] != 0, (vm.self.vars, info[0])     # parked, with a resume point
-        assert info[0] in vm.script('ExecuteUbergraph_LatentPeer')[1], info[0]
-        vm.frames[id(vm.self)]['Seek_Ok'] = True        # what the action leaves in the frame's Ok
-        vm.fire(0)
-        proves('waiting-with-delay.mover-findnearestpathfinderpoint')
-        assert vm.self.vars['Stage'] == 2 and not vm.latent, (vm.self.vars, vm.latent)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    mover = Obj('DeepPathfinderMovement')       # LatentPeer is in tests/Singles.cpp
+    vm = VM(single('LatentPeer'), {'FindNearestPathfinderPoint_Async': latent_call}, Mover=mover, Stage=0, At={})
+    vm.call('Seek')
+    [(fn, _, info, _)] = vm.latent
+    assert ('FindNearestPathfinderPoint_Async', mover) in [l[:2] for l in vm.log], vm.log
+    assert vm.self.vars['Stage'] == 1 and info[0] != 0, (vm.self.vars, info[0])     # parked, with a resume point
+    assert info[0] in vm.script('ExecuteUbergraph_LatentPeer')[1], info[0]
+    vm.frames[id(vm.self)]['Seek_Ok'] = True        # what the action leaves in the frame's Ok
+    vm.fire(0)
+    proves('waiting-with-delay.mover-findnearestpathfinderpoint')
+    assert vm.self.vars['Stage'] == 2 and not vm.latent, (vm.self.vars, vm.latent)
     print('ok  LatentPeer: a latent method on another object parks its function and resumes after it, reading its outs')
 
 
@@ -7728,19 +7724,13 @@ def static_locals():
     vm.fire()
     proves('static-locals.static-int32-count-stage-10')
     assert other.vars['Calls'] == 1802 and vm.self.vars['Calls'] == 1604, (other.vars, vm.self.vars)
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/StaticPlain");\n'
-                             'class StaticPlain : public AActor {\npublic:\n  int32 N;\n'
-                             '  void F() { static int32 Count = N; ++Count; N = Count; }\n};\n', 'StaticPlain')
-    try:
-        vm = VM(os.path.join(out, 'StaticPlain'), N=5)
-        for _ in range(3): vm.call('F')                  # Count = 5 once, then 6, 7, 8
-        other = vm.new(N=40)
-        vm.call('F', on=other)
-        proves('static-locals.static-int32-count-n')
-        assert 'ExecuteUbergraph_StaticPlain' in vm.exports, vm.exports
-        assert (vm.self.vars['N'], other.vars['N']) == (8, 41), (vm.self.vars, other.vars)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    vm = VM(single('StaticPlain'), N=5)                  # in tests/Singles.cpp
+    for _ in range(3): vm.call('F')                      # Count = 5 once, then 6, 7, 8
+    other = vm.new(N=40)
+    vm.call('F', on=other)
+    proves('static-locals.static-int32-count-n')
+    assert 'ExecuteUbergraph_StaticPlain' in vm.exports, vm.exports
+    assert (vm.self.vars['N'], other.vars['N']) == (8, 41), (vm.self.vars, other.vars)
     proves('static-locals.int32-next-static-int32-count')
     refused('StaticValue', '  int32 Next() { static int32 Count = 0; return ++Count; }\n',
             "static Count lives in the ubergraph's frame, where its function then runs: a function that resumes later "
@@ -9038,37 +9028,24 @@ def infer_meta():
     finally:
         shutil.rmtree(dec, ignore_errors=True)
 
-    # Owner/ and User/, each a mod folder; Mixed/ holds two mods' sources, so its header is nobody's.
+    # Owner/ and User/, each a mod folder (owner_user(), Owner/Shared.h); Mixed/ holds two mods' sources, so its header
+    # is nobody's.
+    out = owner_user()
     with tempfile.TemporaryDirectory() as tmp:
         head = '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\n'
         files = {
-            'Owner/Shared.h': '#pragma once\n' + head + 'struct FShared { int32 A; };\nenum class EShared : uint8 { One, Two };\n'
-                              'struct FMarked { UE_STRUCT; int32 B; };\nenum class EMarked : uint8 { X, Y };\nUE_ENUM(EMarked);\n'
-                              'class UShared : public UObject { public: FShared S; EShared E; FMarked M; EMarked K; };\n'
-                              'namespace Core { class UInit : public UObject { public: int32 A; };\n'
-                              'struct FPair { int32 A; }; enum class EKind : uint8 { One, Two };\n'
-                              'class UCoreUser : public UObject { public: FPair P; EKind K; }; }\n',
-            'Owner/Owner.cpp': '#include "Shared.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/Owner");\n',
-            'User/User.cpp': '#include "../Owner/Shared.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/User");\n'
-                             'class AUser : public AActor { FShared S; EShared E; FMarked M; EMarked K; UShared *D; };\n'
-                             'namespace Spawn { class UInit : public UObject { public: int32 B; };\n'
-                             'struct FPair { int32 B; }; enum class EKind : uint8 { Three, Four }; }\n'
-                             'class ATwo : public AActor { Core::UInit *Theirs; Spawn::UInit *Mine; Core::FPair TP; Spawn::FPair MP;\n'
-                             '  Core::EKind TK; Spawn::EKind MK; };\n',
             'Mixed/Mixed.h': '#pragma once\n' + head + 'struct FMixed { int32 A; };\n',
             'Mixed/A.cpp': '#include "Mixed.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/MixA");\nclass AMixA : public AActor { FMixed M; };\n',
             'Mixed/B.cpp': '#include "Mixed.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/MixB");\nclass AMixB : public AActor {};\n'}
         for name, text in files.items():
             os.makedirs(os.path.join(tmp, os.path.dirname(name)), exist_ok=True)
             with open(os.path.join(tmp, name), 'w', encoding='utf-8') as f: f.write(text)
-        out = lambda mod: os.path.join(tmp, 'out', mod)
-        for mod, src in (('Owner', 'Owner/Owner.cpp'), ('User', 'User/User.cpp')):
-            proc = assetgen_compile([os.path.join(tmp, src), UEAPI, out(mod)])
-            assert proc.returncode == 0, proc.stdout + proc.stderr
+        mixed = lambda mod: os.path.join(tmp, 'out', mod)
         proves('sharing-a-class.include-turrets-turrets-h')
         assert {'EShared.uasset', 'FShared.uasset', 'UShared.uasset', 'FMarked.uasset', 'EMarked.uasset'} \
             <= set(os.listdir(out('Owner'))), os.listdir(out('Owner'))
-        assert {f for f in os.listdir(out('User')) if f.endswith('.uasset')} == {'AUser.uasset', 'ATwo.uasset'}, os.listdir(out('User'))
+        assert {f for f in os.listdir(out('User')) if f.endswith('.uasset')} == {'AUser.uasset', 'ATwo.uasset', 'ADimLamp.uasset'}, \
+            os.listdir(out('User'))
         imports = set(import_paths(os.path.join(out('User'), 'AUser')))
         assert {'/Game/_ElytrasMods/Owner/FShared.FShared', '/Game/_ElytrasMods/Owner/EShared.EShared',
                 '/Game/_ElytrasMods/Owner/UShared.UShared_C'} <= imports, sorted(imports)
@@ -9085,7 +9062,7 @@ def infer_meta():
         assert {'/Game/_ElytrasMods/%s/%s' % (mod, leaf) for mod in ('Owner/Core', 'User/Spawn')
                 for leaf in ('UInit.UInit_C', 'FPair.FPair', 'EKind.EKind')} <= imports, sorted(imports)
         proves('sharing-a-class.a-header-in-a-folder')
-        proc = assetgen_compile([os.path.join(tmp, 'Mixed/A.cpp'), UEAPI, out('MixA')])
+        proc = assetgen_compile([os.path.join(tmp, 'Mixed/A.cpp'), UEAPI, mixed('MixA')])
         assert proc.returncode != 0 and 'unimplemented property M: FMixed' in proc.stdout, proc.stdout
     print('ok  InferMeta: plain structs and uint8 enums a reflected position names are cooked, by the folder\'s mod; '
           'CreateDefaultSubobject, a named NewObject and const methods read as UE C++ means them')
@@ -9124,6 +9101,36 @@ def refused_naming(mod, body, pattern, top=''):
         assert proc.returncode != 0 and re.search(pattern, proc.stdout + proc.stderr), (mod, proc.stdout, proc.stderr)
 
 
+def refused_together(mod, cases, top=''):
+    """refused_naming for several sources clang refuses, in one compile: each (class, body, pattern) a class of its own
+    after `top`. Clang reports every error (no -Wfatal-errors), so each class must be refused with a diagnostic of its
+    own: one whose error and notes point at a line of that class and match its pattern. An error clang stopped reporting
+    (its limit is 20) or folded into another class's leaves that class unmatched, and the test fails. Only for what
+    clang refuses: the compiler's own refusals stop the compile at the first. A case's fourth item, if any, is a top of
+    its own, written right before its class and counted as its lines."""
+    text = '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s' % (mod, top)
+    spans = []
+    for cls, body, _, *own in cases:
+        first = text.count('\n') + 1
+        text += (own[0] if own else '') + 'class %s : public AActor {\npublic:\n%s};\n' % (cls, body)
+        spans.append((first, text.count('\n')))
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, mod + '.cpp')
+        with open(src, 'w', encoding='utf-8') as f: f.write(text)
+        proc = assetgen_compile([src, UEAPI, tmp])
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0 and 'too many errors emitted' not in out, (mod, out)
+
+    def owner(block):
+        """The case whose class a diagnostic block (an error and the notes after it) first points into."""
+        for m in re.finditer(re.escape(mod) + r'\.cpp:(\d+):', block):
+            hit = [i for i, (a, b) in enumerate(spans) if a <= int(m.group(1)) <= b]
+            if hit: return hit[0]
+    blocks = re.split(r'(?m)^(?=.*\berror: )', out)[1:]
+    for i, (cls, _, pattern, *_) in enumerate(cases):
+        assert any(owner(b) == i and re.search(pattern, b) for b in blocks), (mod, cls, pattern, out)
+
+
 def enum_map_misuse():
     """UE_ENUM_MAP written wrong is refused by clang with UeMeta.h's own words, naming what was written: a three-argument
     form whose two types are not an enum and FName or FString (none, two enums, an enum and an int32, a TEnum<E> in
@@ -9132,7 +9139,12 @@ def enum_map_misuse():
     pair = (r"requirement '__EnumMapPair__<%s>'.*UE_ENUM_MAP\(Key, Value, Name\): one of Key and Value is an enum and "
             r"the other FName or FString")
     forms = r'UE_ENUM_MAP takes \(Enum\), or \(Key, Value, Name\) to declare the member'
-    for mod, body, pattern in (('EmNoEnum', 'UE_ENUM_MAP(int32, FName, M);', pair % 'int, FName'),
+    proves('ue-enum-map.ue-enum-map-int32-fname',
+           'ue-enum-map.ue-enum-map-tenum-emood',
+           'ue-enum-map.tmap-int32-fname-m-ue',
+           'ue-enum-map.ue-enum-map-fname-emood')
+    refused_together('EnumMapMisuse', [(mod, '  %s\n' % body, pattern) for mod, body, pattern in (
+                               ('EmNoEnum', 'UE_ENUM_MAP(int32, FName, M);', pair % 'int, FName'),
                                ('EmTwoEnums', 'UE_ENUM_MAP(EKind, EKind, M);', pair % 'EKind, EKind'),
                                ('EmIntValue', 'UE_ENUM_MAP(EKind, int32, M);', pair % 'EKind, int'),
                                ('EmTEnum', 'UE_ENUM_MAP(TEnum<EKind>, FName, M);',
@@ -9141,12 +9153,8 @@ def enum_map_misuse():
                                ('EmFour', 'UE_ENUM_MAP(FName, EKind, A, B);', forms),
                                ('EmNone', 'UE_ENUM_MAP();', forms),
                                ('EmOldOther', 'TMap<int32, FName> M = UE_ENUM_MAP(EKind);',
-                                r"no viable conversion from '__EnumMapInit__<EKind>' to 'TMap<int32, FName>'")):
-        proves('ue-enum-map.ue-enum-map-int32-fname',
-               'ue-enum-map.ue-enum-map-tenum-emood',
-               'ue-enum-map.tmap-int32-fname-m-ue',
-               'ue-enum-map.ue-enum-map-fname-emood')
-        refused_naming(mod, '  %s\n' % body, pattern, top='enum class EKind : uint8 { A, B };\nUE_ENUM(EKind);\n')
+                                r"no viable conversion from '__EnumMapInit__<EKind>' to 'TMap<int32, FName>'"))],
+                     top='enum class EKind : uint8 { A, B };\nUE_ENUM(EKind);\n')
 
 
 enum_map_misuse()
@@ -9217,13 +9225,7 @@ def name_too_long():
     is refused, saying it is too long; 1023 characters, the most an FName holds, still cooks."""
     body = '  bool F() { return FName("%s") == FName("A"); }\n'
     refused('NameTooLong', body % ('x' * 1100), 'is too long: 1100 characters')
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'NameAtLimit.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/NameAtLimit");\n'
-                    'class NameAtLimit : public AActor {\npublic:\n%s};\n' % (body % ('x' * 1023)))
-        proc = assetgen_compile([src, UEAPI, tmp])
-        assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert os.path.exists(single('NameAtLimit') + '.uasset')       # its 1023 characters, in tests/Singles.cpp
     print('ok  NameTooLong: an FName over 1023 characters is refused as too long; one of 1023 cooks')
 
 
@@ -9545,23 +9547,13 @@ def instanced_refs():
           'the class HasInstancedReference')
 
 
-OWN_INSTANCED = (
-    '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/OwnInstanced");\n'
-    'class OwnProbe : public UObject {\npublic:\n  int32 V = 1;\n};\n'
-    'class OwnInstanced : public AActor {\npublic:\n  TArray<UObject *> Probes;\n  UObject *One;\n'
-    '  OwnInstanced() {\n    OwnProbe *L = NewObject<OwnProbe>(this, "lower");\n    L->V = 7;\n'
-    '    Probes = {L, NewObject<OwnProbe>(this, "Upper")};\n  }\n'
-    '  UE_DEFAULTS { One = UE_INSTANCED(OwnProbe, this, "Single"); }\n};\n')
-
-
 def own_instanced():
     """OwnInstanced: an own member, or an array of them, pointed at named instanced objects - in the constructor,
     through a local, or in UE_DEFAULTS - holds exports under the CDO and is CPF_InstancedReference (an array, its inner;
     the array CPF_ContainsInstancedReference), so a spawned actor gets copies of its own (CoreNative.cpp:265-282
     instances an object of a class not DefaultToInstanced only for a flagged property). A member initializer is refused,
     naming the two places that take one."""
-    tmp, out, _ = compile_to(OWN_INSTANCED, 'OwnInstanced')
-    base = os.path.join(out, 'OwnInstanced')
+    base = single('OwnInstanced')
     p = invariants.Package(base)
     cdo = p.find('Default__OwnInstanced_C')
 
@@ -9584,7 +9576,6 @@ def own_instanced():
     assert not missing, '; '.join(missing)
     assert st.class_flags & 0x800000, hex(st.class_flags)
     keeps_invariants(base)
-    shutil.rmtree(tmp, ignore_errors=True)
     proves('instanced-objects.ue-instanced-5')
     refused('OwnInstancedInit', '  TArray<UObject *> Probes = {NewObject<UDamageImpulse>(this, "x")};\n',
             'set in its UE_DEFAULTS or constructor')
@@ -9834,16 +9825,10 @@ def func_qualified_call():
 def func_qualified_multicast():
     """The same call to a multicast stays a call by name, with a warning: on a server a multicast runs here and is sent
     (Local | Remote, Actor.cpp 4270-4278), so a forwarding override would send it, and its call to the parent's again."""
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'QcMulti.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/QcMulti");\n'
-                    'class QcMultiBase : public AActor {\npublic:\n  int32 Seen = 0;\n  UE_MULTICAST void Ping() { Seen = 1; }\n};\n'
-                    'class QcMulti : public QcMultiBase {\npublic:\n  void Use() { QcMultiBase::Ping(); }\n};\n')
-        proc = assetgen_compile([src, UEAPI, tmp])
-        proves('calling-the-parent.the-same-call-to-a')
-        assert proc.returncode == 0 and 'QcMultiBase::Ping() is a call by name' in proc.stdout and 'multicast' in proc.stdout, proc.stdout
-        assert 'Ping' not in exports_of(os.path.join(tmp, 'QcMulti')), exports_of(os.path.join(tmp, 'QcMulti'))
+    said = [l for l in LOGS['Singles'].splitlines() if 'QcMultiBase::Ping() is a call by name' in l]     # tests/Singles.cpp
+    proves('calling-the-parent.the-same-call-to-a')
+    assert said and 'multicast' in said[0], LOGS['Singles']
+    assert 'Ping' not in exports_of(single('QcMulti')), exports_of(single('QcMulti'))
 
 
 def rpc_override_ref_params():
@@ -9852,27 +9837,16 @@ def rpc_override_ref_params():
     CopyOutParametersToLocalParameters): the override's own properties are never there, and the walk read null on a
     listen server once a client was connected (EnemyTemplates' spider All_Ragdoll, 2026-11-22). By value the list is
     empty and the value sits in the frame, at the topmost RPC's offset; func_override_params still holds the rest."""
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'RpcRefKid.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/RpcRefKid");\n'
-                    'class RpcRefBase : public AActor {\npublic:\n  float Seen = 0;\n'
-                    '  UE_MULTICAST UE_RELIABLE void MultiAt(const FVector &Where, int32 N) { Seen = Where.X; }\n};\n'
-                    'class RpcRefKid : public RpcRefBase {\npublic:\n'
-                    '  void MultiAt(const FVector &Where, int32 N) { Seen = Where.Y + N; }\n};\n')
-        out = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'RpcRefKid')    # the rules find the parent under Content
-        os.makedirs(out)
-        proc = assetgen_compile([src, UEAPI, out])
-        assert proc.returncode == 0, proc.stdout
-        base, kid = os.path.join(out, 'RpcRefBase'), os.path.join(out, 'RpcRefKid')
-        flags = lambda b: {p.name: p.flags for p in invariants.Package(b).struct(int(export_index(b, 'MultiAt'))).props}
-        proves('rpcs-in-subclasses.void-multiat-const-fvector')
-        assert flags(base)['Where'] & 0x8000100 == 0x8000100, flags(base)     # the RPC's own: OutParm | ReferenceParm
-        assert flags(kid)['Where'] & 0x8000100 == 0, flags(kid)               # the override's: by value
-        assert not func_findings(kid, ['func_override_params', 'func_override_flags', 'func_super_link']), func_findings(kid, ['func_override_params'])
-        fields = {}
-        run_as([kid, base], 'MultiAt', fields, Where={'X': 1.0, 'Y': 2.5, 'Z': 0.0}, N=3)
-        assert fields.get('Seen') == 5.5, fields                              # the body reads it as before
+    # tests/Singles.cpp, under FSD/Content, where the rules find the parent
+    base, kid = single('RpcRefBase'), single('RpcRefKid')
+    flags = lambda b: {p.name: p.flags for p in invariants.Package(b).struct(int(export_index(b, 'MultiAt'))).props}
+    proves('rpcs-in-subclasses.void-multiat-const-fvector')
+    assert flags(base)['Where'] & 0x8000100 == 0x8000100, flags(base)     # the RPC's own: OutParm | ReferenceParm
+    assert flags(kid)['Where'] & 0x8000100 == 0, flags(kid)               # the override's: by value
+    assert not func_findings(kid, ['func_override_params', 'func_override_flags', 'func_super_link']), func_findings(kid, ['func_override_params'])
+    fields = {}
+    run_as([kid, base], 'MultiAt', fields, Where={'X': 1.0, 'Y': 2.5, 'Z': 0.0}, N=3)
+    assert fields.get('Seen') == 5.5, fields                              # the body reads it as before
 
 
 def func_ancestor_iface():
@@ -10721,20 +10695,11 @@ def typing_iface():
 def typing_refusals():
     """`return (void)<value>;` in a void function evaluates the value and returns, as C++ does. A value that can do
     nothing is dropped, so none is ever stepped into the null result a function with no return value has
-    (ScriptCore.cpp 1123-1133); the plain return still leaves the function there."""
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'TypingVoidCast.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/TypingVoidCast");\n'
-                    'class TypingVoidCast : public AActor {\npublic:\n  int32 N;\n'
-                    '  void Cast5() { N = 1; return (void)5; N = 2; }\n'
-                    '  void CastVar() { N = 7; return (void)N; N = 8; }\n};\n')
-        proc = assetgen_compile([src, UEAPI, tmp])
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        for fn, want in (('Cast5', 1), ('CastVar', 7)):
-            me = {'N': 0}
-            run(os.path.join(tmp, 'TypingVoidCast'), fn, self_vars=me)
-            assert me['N'] == want, (fn, me)
+    (ScriptCore.cpp 1123-1133); the plain return still leaves the function there. (tests/Singles.cpp)"""
+    for fn, want in (('Cast5', 1), ('CastVar', 7)):
+        me = {'N': 0}
+        run(single('TypingVoidCast'), fn, self_vars=me)
+        assert me['N'] == want, (fn, me)
     print('ok  `return (void)5;` / `return (void)N;` in a void function return there, no value stepped')
 
 
@@ -10903,16 +10868,9 @@ def drop_result():
 
 def cast_keeps_call():
     """An unused local holding a cast of a call: the cast is pure, the call under it is not, so it still runs."""
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/CastGone");\n'
-                             'class CastGone : public AActor {\npublic:\n  int32 Counter;\n'
-                             '  AActor* Bump() { Counter = Counter + 1; return this; }\n'
-                             '  void Unused() { CastGone* X = Cast<CastGone>(Bump()); }\n};\n', 'CastGone')
-    try:
-        vm = VM(os.path.join(out, 'CastGone'), Counter=4)
-        vm.call('Unused')
-        assert vm.self.vars['Counter'] == 5, vm.self.vars
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    vm = VM(single('CastGone'), Counter=4)
+    vm.call('Unused')
+    assert vm.self.vars['Counter'] == 5, vm.self.vars
     print('ok  CastGone: an unused Cast<T>(Call()) still makes the call')
 
 
@@ -10975,20 +10933,10 @@ def set_to_array_runs(base):
 def no_world_warning():
     """self handed to a world-context parameter from a class with no world of its own is warned about; the editor
     refuses it ("Pin must have a connection", CallFunctionHandler.cpp 547-598). An actor stays silent."""
-    import tempfile
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'NoWorldCtx.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/NoWorldCtx");\n'
-                    'class NoWorldCtx : public UObject {\npublic:\n  APawn *Pawn;\n'
-                    '  void Run() { Pawn = UGameplayStatics::GetPlayerPawn(0); }\n};\n'
-                    'class NoWorldCtxActor : public AActor {\npublic:\n  APawn *Pawn;\n'
-                    '  void Run() { Pawn = UGameplayStatics::GetPlayerPawn(0); }\n};\n')
-        proc = assetgen_compile([src, UEAPI, tmp])
-    warns = [l.strip() for l in proc.stdout.splitlines() if l.strip().startswith('warning:')]
+    warns = [l.strip() for l in LOGS['Singles'].splitlines() if l.strip().startswith('warning:')]
     proves('engine-and-game.ugameplaystatics-getplayerpawn-0')
     assert any('NoWorldCtx::Run' in w and 'world' in w.lower() for w in warns), \
-        'no warning that NoWorldCtx::Run hands GetPlayerPawn a world context with no world (exit %d): %s' % (proc.returncode, warns)
+        'no warning that NoWorldCtx::Run hands GetPlayerPawn a world context with no world: %s' % warns
     assert not any('NoWorldCtxActor' in w for w in warns), warns
     print('ok  NoWorldCtx: self passed as a world context from a class with no world is warned about; an actor is not')
 
@@ -11033,148 +10981,59 @@ class_ctx()
 print("ok  ClassCtx: GetDefault<T>(Class) reads and calls in EX_ClassContext, its object is EX_Self there; a None class "
       "reads zero; a class not known to hold a T is refused")
 
-CTX_STRUCT_ARG_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/CtxStructArg");
-class CtxStructArg final : public AActor {
-public:
-  CtxStructArg *Peer;
-  FVector Scale;
-  UE_PURE FVector Where() const { return Scale; }
-  void Folded() { FVector S = Peer->Where(); Scale = S * 2.0f; }
-  void Direct() { Scale = Peer->Where() * 2.0f; }
-};
-'''
-
-
 def ctx_struct_arg():
     """A struct a call on another object yields, passed straight to a call - written so, or a single-use local
     ForwardSingleUse folds in - names the callee's ReturnValue as the context's r-value: with the object None, a native's
     parameter is default-constructed and a script callee's is the struct's default, where the editor's local reads zero
     (the context_rvalue rule)."""
-    tmp, out, _ = compile_to(CTX_STRUCT_ARG_SRC, 'CtxStructArg')
-    try:
-        proves('engine-and-game.makecarverequests-owner')
-        vmsem_holds(os.path.join(out, 'CtxStructArg'), 'context_rvalue')
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    proves('engine-and-game.makecarverequests-owner')
+    vmsem_holds(single('CtxStructArg'), 'context_rvalue')
     print('ok  CtxStructArg: a struct from a call on another object, as an argument, is zeroed when the object is None')
-
-
-BOOL_EQ_SPILL_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/BoolEqSpill");
-class BoolEqSpill : public AActor {
-public:
-  TArray<int32> Upto(int32 N) { TArray<int32> R; for (int32 I = 0; I < 2 * N; ++I) R.Add(I); return R; }
-  int32 Eq(bool X, bool Y) { return (X == true ? 1 : 0) + (X != Y ? 10 : 0) + (Y == false ? 100 : 0); }
-  int32 Count(int32 N) { return Upto(N).Num() * 10 + (Upto(N).Contains(3) ? 1 : 0); }
-};
-'''
 
 
 def bool_eq_spill():
     """`X == true` over bools is EqualEqual_BoolBool, as the editor's node, not EqualEqual_IntInt of two Conv_BoolToInt;
     and a container read on a call's result (`Upto(N).Num()`) steps it from a local, where it was refused."""
-    tmp, out, _ = compile_to(BOOL_EQ_SPILL_SRC, 'BoolEqSpill')
-    try:
-        base = os.path.join(out, 'BoolEqSpill')
-        vm = VM(base)
-        for x, y in itertools.product((True, False), repeat=2):
-            want = (1 if x else 0) + (10 if x != y else 0) + (100 if not y else 0)
-            proves('bitwise-operators-and.bdone-true')
-            assert vm.call('Eq', X=x, Y=y) == want, (x, y)
-        for n in (0, 1, 2):
-            proves('container-methods.getitems-num')
-            assert vm.call('Count', N=n) == 20 * n + (1 if 2 * n > 3 else 0), n
+    base = single('BoolEqSpill')
+    vm = VM(base)
+    for x, y in itertools.product((True, False), repeat=2):
+        want = (1 if x else 0) + (10 if x != y else 0) + (100 if not y else 0)
         proves('bitwise-operators-and.bdone-true')
-        assert 'EqualEqual_IntInt' not in dump('walkscript.py', base, exports_of(base).index('Eq'))
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        assert vm.call('Eq', X=x, Y=y) == want, (x, y)
+    for n in (0, 1, 2):
+        proves('container-methods.getitems-num')
+        assert vm.call('Count', N=n) == 20 * n + (1 if 2 * n > 3 else 0), n
+    proves('bitwise-operators-and.bdone-true')
+    assert 'EqualEqual_IntInt' not in dump('walkscript.py', base, exports_of(base).index('Eq'))
     print('ok  BoolEqSpill: bool == / != is EqualEqual_BoolBool; Get().Num() reads the result from a local')
-
-
-PARTIAL_QUAL_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/PartialQual");
-namespace PqOuter::PqLib {
-class PqMgr : public AActor {
-public:
-  int32 N;
-};
-class PqData : public AActor {
-public:
-  ::PqOuter::PqLib::PqMgr *Cached;
-  void SetMgr(::PqOuter::PqLib::PqMgr *M) { Cached = M; }
-};
-}
-namespace PqOuter {
-class PqUser : public AActor {
-public:
-  PqLib::PqData *D;
-  void Pick(bool C) { PqLib::PqMgr *A = nullptr; D->SetMgr(C ? A : D->Cached); }
-};
-}
-'''
 
 
 def partial_qual():
     """A mod class named as far as its namespace needs (`PqLib::PqMgr *` inside PqOuter), as clang also spells a ?:
     over two of them, is that class: an object, not the int64 of a raw pointer. Before, the value went in an
     Int64Property, which the GC does not see, into an object parameter."""
-    tmp, out, _ = compile_to(PARTIAL_QUAL_SRC, 'PartialQual')
-    try:
-        base = os.path.join(out, 'PqOuter', 'PqUser')
-        w = dump('walkscript.py', base, exports_of(base).index('Pick'))
-        proves('namespaces-and-folders.weapons-rifle')
-        assert 'Int64Const' not in w and not re.search(r'\bLet\s+__Branch', w), w
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    base = single('PqOuter/PqUser')
+    w = dump('walkscript.py', base, exports_of(base).index('Pick'))
+    proves('namespaces-and-folders.weapons-rifle')
+    assert 'Int64Const' not in w and not re.search(r'\bLet\s+__Branch', w), w
     print('ok  PartialQual: a partly qualified mod class pointer is an object, in a local and through ?:')
-
-
-ENUM_ASSET_REF_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/EnumAssetRef");
-enum class EPick : uint8 { A = 0, B = 1, EPick_MAX = 2 };
-UE_ENUM(EPick);
-namespace Assets::_ElytrasMods::EnumAssetRef {
-UE_ASSET_AT(::UUserDefinedEnum, EPickAsset, "/Game/_ElytrasMods/EnumAssetRef/EPick.EPick");
-}
-class EnumAssetRef : public AActor {
-public:
-  EPick Cur;
-  FString Named(EPick P) {
-    Cur = P;
-    return UKismetNodeHelperLibrary::GetEnumeratorUserFriendlyName(&Assets::_ElytrasMods::EnumAssetRef::EPickAsset, (uint8)P);
-  }
-};
-'''
 
 
 def enum_asset_ref():
     """A UE_ENUM a property is typed with, also named as an asset (`&Assets::...::EPick` to GetValidValue or
     GetEnumeratorUserFriendlyName), is one import: two rows for one object break the linker's import_unique rule."""
-    tmp, out, _ = compile_to(ENUM_ASSET_REF_SRC, 'EnumAssetRef')
-    try:
-        vmsem_holds(os.path.join(out, 'EnumAssetRef'), 'import_unique')
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    vmsem_holds(single('EnumAssetRef'), 'import_unique')
     print('ok  EnumAssetRef: an enum used as a type and named as an asset is imported once')
-
-
-STR_SELECT_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/StrSelect");
-class StrSelect : public AActor {
-public:
-  FString Said(bool Init) { return FString(Init ? "Enabled" : "Disabled") + " listener"; }
-};
-'''
 
 
 def str_select():
     """`C ? "A" : "B"` is a select of two FStrings: its temp is stored with EX_Let, as a string, not EX_LetObj, which
     only ran because execLetObj steps an EX_StringConst into the FString it is given."""
-    tmp, out, _ = compile_to(STR_SELECT_SRC, 'StrSelect')
-    try:
-        base = os.path.join(out, 'StrSelect')
-        vmsem_holds(base, 'typing_let_opcode', 'typing_literal_receiver')
-        vm = VM(base)
-        proves('logical-operators-and.fstring-c-on-off')
-        assert [vm.call('Said', Init=b) for b in (True, False)] == ['Enabled listener', 'Disabled listener']
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    base = single('StrSelect')
+    vmsem_holds(base, 'typing_let_opcode', 'typing_literal_receiver')
+    vm = VM(base)
+    proves('logical-operators-and.fstring-c-on-off')
+    assert [vm.call('Said', Init=b) for b in (True, False)] == ['Enabled listener', 'Disabled listener']
     print('ok  StrSelect: a ?: over string literals stores a string')
 
 
@@ -11225,7 +11084,7 @@ def covariant_containers():
     iface = 'class IScorable {\npublic:\n  UE_INTERFACE;\n  int32 Points();\n};\n' \
             'class Nugget : public AActor, public IScorable {\npublic:\n  int32 Points() { return 5; }\n};\n'
     proves('container-variables.tarray-iscorable', 'container-variables.fill-actors')
-    for mod, body, pattern in (
+    refused_together('CovRefusals', [(mod, '  %s\n' % body, pattern) for mod, body, pattern in (
             ('CovIfacePtr', 'TArray<Nugget *> Ns;\n  int32 N(const TArray<IScorable *> &A) { return A.Num(); }\n'
                             '  int32 F() { return N(Ns); }', r"'TArray<Nugget \*>' to 'const TArray<IScorable \*>'"),
             ('CovIface', 'TArray<Nugget *> Ns;\n  int32 N(const TArray<TScriptInterface<IScorable>> &A) { return A.Num(); }\n'
@@ -11241,8 +11100,7 @@ def covariant_containers():
                            '  int32 F() { return N(M); }', r"'TMap<\[\.\.\.\], UObject \*>' to 'const TMap<\[\.\.\.\], AActor \*>'"),
             ('CovMutRef', 'TArray<AActor *> As;\n  void N(TArray<UObject *> &A) { A.Clear(); }\n  void F() { N(As); }',
              r"non-const lvalue reference to type 'TArray<UObject \*>' cannot bind to a value of unrelated type "
-             r"'TArray<AActor \*>'")):
-        refused_naming(mod, '  %s\n' % body, pattern, top=iface)
+             r"'TArray<AActor \*>'"))], top=iface)
 
 
 covariant_containers()
@@ -11279,16 +11137,15 @@ def range_enumerate():
     assert list(mine['Bag'].values()) == [[1, 102, 203]], mine['Bag']
     proves('range-for-over.index-0', 'range-for-over.auto-e-items-enumerate')
     const = r"cannot assign to variable '%s' with const-qualified type 'const %s"
-    for mod, body, pattern in (
+    members = '  TArray<int32> Items;\n  TArray<FVector> Points;\n  TSet<int32> Seen;\n'
+    refused_together('EnRefusals', [(mod, members + '  void F() { %s }\n' % body, pattern) for mod, body, pattern in (
             ('EnIndex', 'for (auto &[Item, Index] : Items.Enumerate()) Index = 0;', const % ('Index', 'int32')),
             ('EnIndexInc', 'for (auto &[Item, Index] : Items.Enumerate()) ++Index;', const % ('Index', 'int32')),
             ('EnIndexCopy', 'for (auto [Item, Index] : Items.Enumerate()) Index += 1;', const % ('Index', 'int32')),
             ('EnConstItem', 'for (const auto &[Item, Index] : Items.Enumerate()) Item = 0;', const % ('Item', 'int')),
             ('EnConstMember', 'for (const auto &[P, I] : Points.Enumerate()) P.Z = 1;', const % ('P', 'FVector')),
-            ('EnSet', 'for (auto &[Item, Index] : Seen.Enumerate()) {}', r"no member named 'Enumerate' in 'TSet<int>'"),
-            ('EnLocal', 'auto E = Items.Enumerate();', r'unimplemented local E: TEnumerated<int>')):
-        refused_naming(mod, '  TArray<int32> Items;\n  TArray<FVector> Points;\n  TSet<int32> Seen;\n'
-                            '  void F() { %s }\n' % body, pattern)
+            ('EnSet', 'for (auto &[Item, Index] : Seen.Enumerate()) {}', r"no member named 'Enumerate' in 'TSet<int>'"))])
+    refused_naming('EnLocal', members + '  void F() { auto E = Items.Enumerate(); }\n', r'unimplemented local E: TEnumerated<int>')
 
 
 range_enumerate()
@@ -11440,14 +11297,8 @@ def object_through_interface():
     """`TScriptInterface<ITargetable>(Player)->Fn()` on an object UeApi does not know implements the interface is the
     editor's call of it: InterfaceContext of the object itself, no ObjToInterfaceCast (execInterfaceContext takes the object
     out of what it steps). Cast<T> of a weak member is DynamicCast of its StructMemberContext."""
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/ObjThroughIface");\n'
-                             'class ObjThroughIface : public AActor {\npublic:\n  UHealthComponentBase *H = nullptr;\n'
-                             '  AProjectileBase *P = nullptr;\n  void Go(APlayerCharacter *Player, FDamageData Data) {\n'
-                             '    H = TScriptInterface<ITargetable>(Player)->GetTargetHealthComponent();\n'
-                             '    P = Cast<AProjectileBase>(Data.DamageCauser);\n  }\n};\n', 'ObjThroughIface')
-    base = os.path.join(out, 'ObjThroughIface')
+    base = single('ObjThroughIface')
     text = dump('walkscript.py', base, export_index(base, 'Go'))
-    shutil.rmtree(tmp, ignore_errors=True)
     proves('interface-values.tscriptinterface-itargetable')
     assert 'ObjToInterfaceCast' not in text, text
     assert re.search(r"InterfaceContext\s*\n.*LocalVariable\s+Player@(.*\n)*.*VirtualFunction\s+GetTargetHealthComponent", text), text
@@ -11463,16 +11314,10 @@ def native_interface_members():
     """A native interface a game class implements is a base of its UeApi class, so its functions are members: on self
     a call by name with no context, as ENE_SpiderBase_Large calls QueueMontage; on another object InterfaceContext of it,
     as TScriptInterface<I>(Obj)->Fn() is."""
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/NativeIfaceMembers");\n'
-                             'class NativeIfaceMembers : public ASpiderEnemy {\npublic:\n  FVector At;\n  float Len = 0.0f;\n'
-                             '  void Mine(UAnimMontage *M) { At = GetTargetCenterMass(); Len = QueueMontage(M); }\n'
-                             '  void Theirs(ASpiderEnemy *Other, UAnimMontage *M) { Len = Other->QueueMontage(M); }\n};\n',
-                             'NativeIfaceMembers')
-    base = os.path.join(out, 'NativeIfaceMembers')
+    base = single('NativeIfaceMembers')
     keeps_invariants(base)
     mine = dump('walkscript.py', base, export_index(base, 'Mine'))
     theirs = dump('walkscript.py', base, export_index(base, 'Theirs'))
-    shutil.rmtree(tmp, ignore_errors=True)
     proves('interface-values.native-interface-member')
     assert 'Context' not in mine, mine
     assert re.search(r"VirtualFunction\s+GetTargetCenterMass", mine) and re.search(r"VirtualFunction\s+QueueMontage", mine), mine
@@ -11486,13 +11331,8 @@ print('ok  NativeIfaceMembers: a native interface\'s function is a member of a c
 def derived_struct_conv():
     """A struct passes where its base's conversion is wanted: FHitResult's FVector_NetQuantize Location to a const
     FTransform& is Conv_VectorToTransform, as FVector's is; to an FVector it passes as is."""
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/DerivedStructConv");\n'
-                             'class DerivedStructConv : public AActor {\npublic:\n  FTransform T;\n  FVector V;\n'
-                             '  void Take(const FTransform &X) { T = X; }\n'
-                             '  void Go(FHitResult Hit) { Take(Hit.Location); V = Hit.ImpactPoint; }\n};\n', 'DerivedStructConv')
-    base = os.path.join(out, 'DerivedStructConv')
+    base = single('DerivedStructConv')
     text = dump('walkscript.py', base, export_index(base, 'Go'))
-    shutil.rmtree(tmp, ignore_errors=True)
     proves('number-conversions.take-hit-location')
     assert re.search(r"Function'Conv_VectorToTransform'\s*\n.*StructMemberContext\s+Location@", text), text
     assert re.search(r"Let\s+V@.*\n.*\n.*StructMemberContext\s+ImpactPoint@", text), text
@@ -11506,20 +11346,14 @@ def static_class_of_declared():
     """Two classes whose defaults name each other's class: `StaticClassOf<MutEgg>()` on a class only declared so far is
     MutEgg_C, as a default and as a value, where `MutEgg::StaticClass()` needs MutEgg complete."""
     import dumpexp
-    tmp, out, _ = compile_to(EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/Mut");\nclass MutEgg;\n'
-                             'class MutHen : public AActor {\npublic:\n  TSubclassOf<AActor> Egg = StaticClassOf<MutEgg>();\n'
-                             '  UClass *Which() { return StaticClassOf<MutEgg>(); }\n};\n'
-                             'class MutEgg : public AActor {\npublic:\n  TSubclassOf<AActor> Hen = MutHen::StaticClass();\n};\n',
-                             'Mut')
     proves('staticclass-on-the.staticclassof-egg')
     for cls, member, other in (('MutHen', 'Egg', 'MutEgg'), ('MutEgg', 'Hen', 'MutHen')):
-        base = os.path.join(out, cls)
+        base = single(cls)
         imports, exports = dumpexp.load(base)[4:6]
         cdo = dump('dumptags.py', base, [e['name'] for e in exports].index('Default__%s_C' % cls))
         idx = int(re.search(r'%s \[0\] ObjectProperty size=4: index (-\d+)' % member, cdo).group(1))
         assert imports[-idx - 1] == "BlueprintGeneratedClass'%s_C'" % other, (cls, imports, cdo)
-    text = dump('walkscript.py', os.path.join(out, 'MutHen'), export_index(os.path.join(out, 'MutHen'), 'Which'))
-    shutil.rmtree(tmp, ignore_errors=True)
+    text = dump('walkscript.py', single('MutHen'), export_index(single('MutHen'), 'Which'))
     proves('staticclass-on-the.staticclassof-egg')
     assert re.search(r"ObjectConst\s+imp\[\d+\]:BlueprintGeneratedClass'MutEgg_C'", text), text
 
@@ -11633,33 +11467,12 @@ def game_struct():
         assert want in src, (want, proc.stdout[-2000:] + proc.stderr[-2000:], src)
 
 
-WILDCARD_SET_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/WildSet");
-struct FWsPair { UE_STRUCT; TMap<FName, FVector> Spots; };
-class WsSetter : public AActor {
-public:
-  FVector V;
-  TMap<FName, FVector> M;
-  TArray<FVector> Arr;
-  FWsPair P;
-  void Go(AActor *A) {
-    UKismetSystemLibrary::SetStructurePropertyByName(A, "V", V);
-    UBlueprintMapLibrary::SetMapPropertyByName(A, "M", (TMap<int, int>&)P.Spots);
-    UKismetArrayLibrary::SetArrayPropertyByName(A, "Arr", (TArray<int>&)Arr);
-  }
-};
-'''
-
-
 def wildcard_setters():
     """A wildcard parameter takes any struct or container, from under the cast that lets clang pass it (or, for
     SetStructurePropertyByName, FGenericStruct's template constructor): the thunk reads the argument's own property, so
     the variable itself is passed, as the editor's pin wired to it is."""
-    tmp, out, _ = compile_to(WILDCARD_SET_SRC, 'WildSet')
-    try:
-        pkg = os.path.join(out, 'WsSetter')
-        text = dump('walkscript.py', pkg, export_index(pkg, 'Go'))
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    pkg = single('WsSetter')
+    text = dump('walkscript.py', pkg, export_index(pkg, 'Go'))
     proves('properties-of-other.ukismetsystemlibrary')
     for fn, arg in (('SetStructurePropertyByName', r'InstanceVariable\s+V@'), ('SetMapPropertyByName', r'StructMemberContext\s+Spots_'),
                     ('SetArrayPropertyByName', r'InstanceVariable\s+Arr@')):
@@ -12065,41 +11878,35 @@ def none_locals():
     variable it makes unique `<Base>_<N>`, N from 0 (FBlueprintEditorUtils::FindUniqueKismetName), and so does the
     compiler here: None_0, or None_1 past a member None_0, with every reference, and a warning once naming the function,
     the variable, its line and the new name. In a method, an event, an out-of-class definition and a free function, as
-    a local and as a parameter; the renamed one is read and written, and the function returns what C++ does."""
-    def compiled(tmp, mod, body, why, top='', after=''):
-        src = os.path.join(tmp, mod + '.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s'
-                    'class %s : public AActor {\npublic:\n%s};\n%s' % (mod, top, mod, body, after))
-        proc = assetgen_compile([src, UEAPI, tmp])
-        lines = [l for l in proc.stdout.splitlines() if 'warning: ' + why in l]
-        assert proc.returncode == 0 and len(lines) == 1, (mod, proc.stdout)
-        return os.path.join(tmp, mod)
-    with tempfile.TemporaryDirectory() as tmp:
-        proves('overloading.none-local')
-        base = compiled(tmp, 'NoneLocal', '  int32 Sum(int32 V) {\n    int32 None = V + 1;\n    None = None * 2;\n'
-                        '    return None;\n  }\n',
-                        'NoneLocal::Sum: the local None (NoneLocal.cpp:7) is UE\'s empty name, in any case, whose every '
-                        'read and write would be dead in game: renamed None_0')
-        props = runscript.props_of(base, 'Sum')
-        assert 'None_0' in props and 'None' not in props, props
-        for v in (-3, 0, 5):
-            assert run(base, 'Sum', V=v)[0] == (v + 1) * 2, v
-        base = compiled(tmp, 'NoneTaken', '  int32 None_0 = 5;\n  int32 Add(int32 V) { int32 None = V; None = None + 1; return None + None_0; }\n',
-                        'NoneTaken::Add: the local None (NoneTaken.cpp:7) is UE\'s empty name, in any case, whose every '
-                        'read and write would be dead in game: renamed None_1')
-        assert 'None_1' in runscript.props_of(base, 'Add'), runscript.props_of(base, 'Add')
-        assert run(base, 'Add', {'None_0': 5}, V=3)[0] == 9
-        base = compiled(tmp, 'NoneParm', '  int32 Twice(int32 none) { return none * 2; }\n',
-                        'NoneParm::Twice: the parameter none (NoneParm.cpp:6) is UE\'s empty name, in any case, whose '
-                        'every read and write would be dead in game: renamed none_0')
-        assert run(base, 'Twice', None_0=4)[0] == 8     # none_0 is FName (none, 1), stored as the package's "None"
-        compiled(tmp, 'NoneEvent', '  int32 Count = 0;\n  void ReceiveBeginPlay();\n',
-                 'NoneEvent::ReceiveBeginPlay: the local NONE (NoneEvent.cpp:10) is UE\'s empty name',
-                 after='void NoneEvent::ReceiveBeginPlay() {\n  int32 NONE = 2;\n  Count = NONE;\n}\n')
-        compiled(tmp, 'NoneFree', '  int32 Count = 0;\n  void Bump() { Count = Half(Count); }\n',
-                 'Half: the local None (NoneFree.cpp:4) is UE\'s empty name',
-                 top='inline int32 Half(int32 X) { int32 None = X / 2; return None; }\n')
+    a local and as a parameter; the renamed one is read and written, and the function returns what C++ does. The
+    classes are in tests/Singles.cpp; each warning names the line its declaration is on there."""
+    lines = open(os.path.join(TESTS, 'Singles.cpp'), encoding='utf-8').read().split('\n')
+
+    def at(text):
+        where = [i + 1 for i, l in enumerate(lines) if text in l]
+        assert len(where) == 1, (text, where)
+        return 'Singles.cpp:%d' % where[0]
+
+    def compiled(cls, why):
+        said = [l for l in LOGS['Singles'].splitlines() if 'warning: ' + why in l]
+        assert len(said) == 1, (cls, why, LOGS['Singles'])
+        return single(cls)
+    proves('overloading.none-local')
+    base = compiled('NoneLocal', 'NoneLocal::Sum: the local None (%s) is UE\'s empty name, in any case, whose every '
+                    'read and write would be dead in game: renamed None_0' % at('int32 None = V + 1;'))
+    props = runscript.props_of(base, 'Sum')
+    assert 'None_0' in props and 'None' not in props, props
+    for v in (-3, 0, 5):
+        assert run(base, 'Sum', V=v)[0] == (v + 1) * 2, v
+    base = compiled('NoneTaken', 'NoneTaken::Add: the local None (%s) is UE\'s empty name, in any case, whose every '
+                    'read and write would be dead in game: renamed None_1' % at('int32 None = V; None = None + 1;'))
+    assert 'None_1' in runscript.props_of(base, 'Add'), runscript.props_of(base, 'Add')
+    assert run(base, 'Add', {'None_0': 5}, V=3)[0] == 9
+    base = compiled('NoneParm', 'NoneParm::Twice: the parameter none (%s) is UE\'s empty name, in any case, whose '
+                    'every read and write would be dead in game: renamed none_0' % at('int32 Twice(int32 none)'))
+    assert run(base, 'Twice', None_0=4)[0] == 8     # none_0 is FName (none, 1), stored as the package's "None"
+    compiled('NoneEvent', 'NoneEvent::ReceiveBeginPlay: the local NONE (%s) is UE\'s empty name' % at('int32 NONE = 2;'))
+    compiled('NoneFree', 'Half: the local None (%s) is UE\'s empty name' % at('int32 None = X / 2;'))
 
 
 none_locals()
@@ -12110,22 +11917,6 @@ print('ok  Names: a local or a parameter named None, in any case, is renamed Non
 
 import invariants
 from invariant_rules import delegates as deleg_rules
-
-DELEG_RULES = {'dispatcher_signature_export', 'delegate_property_signature', 'delegate_signature_not_called',
-               'multicast_operand_is_dispatcher', 'broadcast_matches_signature', 'delegate_bind_matches_signature',
-               'timer_by_name_resolves'}
-
-
-def deleg_rules_hold():
-    """Every package built here keeps the DELEG rules: each dispatcher names its own FUNC_Delegate signature, no call
-    reaches a signature, every multicast opcode works on a dispatcher variable, every broadcast passes its signature's
-    parameters, and every function bound by name is found on the bound object's class with the signature's parameter
-    chain. (test_bytecode.py's sweep() runs them over every suite package once they are in invariants.py.)"""
-    bases = invariants.packages([ROOT])
-    found = [(os.path.relpath(b, ROOT), *f) for b in bases for f in invariants.check(invariants.Package(b), only=DELEG_RULES)]
-    assert not found, '\n'.join('%s  %s %s: %s' % f for f in found[:20])
-    print('ok  %d packages keep the %d DELEG rules' % (len(bases), len(DELEG_RULES)))
-
 
 def dispatch_facts():
     """What a Blueprint binding to DispatchRuns sees: each UE_DISPATCHER is a MulticastInlineDelegateProperty whose
@@ -12386,7 +12177,6 @@ def inherited_fire():
     assert vm.self.vars['Got'] == 40, vm.self.vars
 
 
-deleg_rules_hold()
 dispatch_facts()
 dispatch_runs()
 dispatch_kid()
@@ -12892,9 +12682,8 @@ def native_dispatcher_refusals():
     EventTriggeredDelegate, one of FSD's 17). The Call refusal names the opt-in, UE_FORCE_BROADCAST."""
     proves('broadcast.ondestroyed-broadcast-this')
     refused('DispatchNativeFire', '  void F() { OnDestroyed.Broadcast(this); }\n',
-            'OnDestroyed is a native dispatcher (AActor::OnDestroyed) that is not BlueprintCallable')
-    refused('DispatchNativeFire', '  void F() { OnDestroyed.Broadcast(this); }\n',
-            'UE_FORCE_BROADCAST(OnDestroyed).Broadcast(...) broadcasts it anyway')
+            ('OnDestroyed is a native dispatcher (AActor::OnDestroyed) that is not BlueprintCallable',
+             'UE_FORCE_BROADCAST(OnDestroyed).Broadcast(...) broadcasts it anyway'))
     proves('binding-handlers.e-eventtriggereddelegate-add')
     refused('DispatchNotAssignable', '  AGameEvent *E = nullptr;\n  void Ping() {}\n'
             '  void F() { E->EventTriggeredDelegate.Add(this, &DispatchNotAssignable::Ping); }\n',
@@ -12992,10 +12781,6 @@ refused('DelegateForeign', '  UE_DISPATCHER(OnHit, int32 Points);\n  void F() { 
 refused('DelegateForeignTimer', '  void F() { UKismetSystemLibrary::K2_SetTimerDelegate({this, &DelegateOther::ForeignTick}, '
         '1.0f, false, 0.0f, 0.0f); }\n', 'cannot bind DelegateOther::ForeignTick',
         top='class DelegateOther : public AActor {\npublic:\n  void ForeignTick() {}\n};\n')
-# UE_DISPATCHER's signature function is a real member: calling it runs its empty stub and broadcasts nothing, a call
-# the editor's backend never emits (KismetCompilerVMBackend.cpp 1248-1252).
-refused('DispatchSigCall', '  UE_DISPATCHER(OnHit, int32 Points);\n  void F() { OnHit__DelegateSignature(1); }\n',
-        'OnHit__DelegateSignature is the dispatcher\'s signature')
 # K2_SetTimer by name: a method with parameters, an inline one, a misspelled one - the engine sets no timer
 # (KismetSystemLibrary.cpp 449-497).
 proves('timers.k2-settimer-this-poll-1')
@@ -13490,9 +13275,7 @@ def comp_root_keep():
         p, ci = class_pkg(os.path.join(folder, cls))
         got = {var: world_location(p, ci, var) for var in want}
         assert got == want, '%s: components sit at %s from the actor, want %s' % (cls, got, want)
-    tmp, out, log = compile_to(open(os.path.join(TESTS, 'CompRootKeep.cpp'), encoding='utf-8-sig').read(), 'CompRootKeep')
-    shutil.rmtree(tmp, ignore_errors=True)
-    assert "is the actor's root" not in log, log
+    assert "is the actor's root" not in LOGS['CompRootKeep'], LOGS['CompRootKeep']
     for cls in ('CompRootKeep', 'RigChar', 'RigSpot', 'RigBase'): keeps_invariants(os.path.join(folder, cls))
     print('ok  CompRootKeep: a subclass\'s first scene component attaches to the inherited root and keeps its transform')
 
@@ -13600,17 +13383,11 @@ def ich_game_between():
     """A game Blueprint between the class and a component's owner with a record of its own for it (UeIchRecords):
     ENE_Spider_ExploderTank_C's InheritableComponentHandler holds a template of ENE_PF_SpiderBase_C's `enemy`, so a
     child's override is archetyped on that one (GetArchetype finds it first), not on the owner's node."""
-    src = EDIT_HEAD + ('#include "UeApi/Game/ENE_Spider_ExploderTank_C.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/IchBetween");\n'
-                       'class IchKid : public ENE_Spider_ExploderTank_C {\npublic:\n  UE_DEFAULTS { enemy->KillShout = nullptr; }\n};\n')
-    tmp, out, _ = compile_to(src, 'IchBetween')
-    try:
-        p, ci = class_pkg(os.path.join(out, 'IchKid'))
-        e = p.exports[template(p, ci, 'enemy')]
-        want = '/Game/Enemies/Spider/ExploderTank/ENE_Spider_ExploderTank.ENE_Spider_ExploderTank_C:Enemy_GEN_VARIABLE'
-        proves('components-a-parent.enemy-killshout-nullptr')
-        assert p.path(e['tmpl']).lower() == want.lower(), p.path(e['tmpl'])
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    p, ci = class_pkg(single('IchKid'))
+    e = p.exports[template(p, ci, 'enemy')]
+    want = '/Game/Enemies/Spider/ExploderTank/ENE_Spider_ExploderTank.ENE_Spider_ExploderTank_C:Enemy_GEN_VARIABLE'
+    proves('components-a-parent.enemy-killshout-nullptr')
+    assert p.path(e['tmpl']).lower() == want.lower(), p.path(e['tmpl'])
     print('ok  IchBetween: an override template is archetyped on a game Blueprint\'s record between, not the owner\'s node')
 
 
@@ -14651,7 +14428,6 @@ def defaults_braces_other_mod():
     """Another mod's UE_STRUCT_IN struct is no engine struct: a member its braces leave out has the initializer the
     shared header gives it (B = 4), written as in C++. DboOtherMod, built beside it, cooks the struct."""
     import struct
-    asset('DboOtherMod')
     base = asset('DefaultsBracesOther')
     keeps_invariants(base)
     pkg = invariants.Package(base)
@@ -14698,7 +14474,6 @@ def defaults_other_ctor():
     every member's value; only an engine struct's constructor is one no header says. Refused on fa30eccf as "holds what
     the engine's FDboOther constructor sets"."""
     import struct
-    asset('DboOtherMod')
     base = asset('DefaultsOtherCtor')
     keeps_invariants(base)
     pkg = invariants.Package(base)
@@ -14878,7 +14653,6 @@ def defaults_own_nest():
     Time and Distance may be written; N is its initializer 0. Where the new braces leave Time out it would load the
     initializer's 0.5: refused, naming Time. Refused on fa30eccf + the r5 fixes at Hit.FaceIndex, which needs no tag."""
     here = os.path.dirname(asset('DefaultsOwnNest'))
-    asset('DboOtherMod')                            # cooks FDonOther, so H's import of it resolves
     base = os.path.join(here, 'DefaultsOwnNest')
     keeps_invariants(base)
     pkg = invariants.Package(base)
@@ -15106,7 +14880,6 @@ def asset_chain_unsaid():
     an asset of a class of this mod below it (AS_AcuLocal) and a UE_DEFAULTS below it (UAcuKid) load over a value no
     header says either: each warns, naming the member and the engine class. The pairs the header does say are still
     listed as removed: o, of UAcsNodes's {o: x}."""
-    asset('AssetChainOwner')
     user = os.path.dirname(asset('AssetChainUser'))
     for where in ('AS_AcuNodes.SourceToTarget', 'AS_AcuLocal.SourceToTarget', 'UAcuKid::UE_DEFAULTS: SourceToTarget'):
         line = 'warning: %s: UNodeMappingContainer\'s default object holds a value that no header says' % where
@@ -15403,14 +15176,8 @@ def unlike_cpp_refusals():
     refused('QoCastRef', '  int32 Go(AActor *A) { return Cast<QoBase>(A)->QoBase::Bump(1); }\n', why, top=sup)
     refused('QoMacroRef', '  QoBase *Other;\n  int32 Go() { return BUMP(Other); }\n', why,
             top=sup + '#define BUMP(O) O->QoBase::Bump(1)\n')
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'QoByName.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/QoByName");\n' + sup +
-                    'class QoByName : public AActor {\npublic:\n  QoBase *Other;\n  QoBase *GetOther() { return Other; }\n'
-                    '  int32 Go(AActor *A) { return Other->Bump(1) + GetOther()->Bump(1) + Cast<QoBase>(A)->Bump(1); }\n};\n')
-        proc = assetgen_compile([src, UEAPI, tmp])
-        assert proc.returncode == 0, proc.stdout
+    # By name, each compiles: QoByName, in tests/Singles.cpp, which build() compiles.
+    assert os.path.exists(single('QoByName') + '.uasset')
 
 
 unlike_cpp_refusals()
@@ -15455,22 +15222,9 @@ def widget_no_tree_warns():
     WidgetBlueprintGeneratedClass (Initialize, 109-151). Every widget class AssetGen cooks is a BlueprintGeneratedClass,
     so it starts with an empty tree, under a game widget Blueprint (WtGameKid) too: the compile warns, unless the class
     or a mod class above it sets WidgetTree->RootWidget (WtTree, WtTreeKid) or overrides OnPaint (WtPaint)."""
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'WtBare.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/Engine.h"\n#include "UeApi/UMG.h"\n'
-                    '#include "UeApi/Game/UI_AvailablePerkPoints_C.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/WtBare");\n'
-                    'class UWtBare : public UUserWidget {\npublic:\n  int32 Shown = 0;\n  void Construct() { Shown += 1; }\n};\n'
-                    'class UWtGameKid : public Game::UI::HUD_SpaceRig::KPI::UI_AvailablePerkPoints_C {};\n'
-                    'class UWtTree : public UUserWidget {\npublic:\n  void OnInitialized() {\n    WidgetTree->RootWidget = '
-                    'Cast<UTextBlock>(UGameplayStatics::SpawnObject(UTextBlock::StaticClass(), WidgetTree));\n  }\n};\n'
-                    'class UWtTreeKid : public UWtTree {};\n'
-                    'class UWtPaint : public UUserWidget {\npublic:\n  void OnPaint(FPaintContext &Context) const {}\n};\n')
-        proc = assetgen_compile([src, UEAPI, tmp])
-        assert proc.returncode == 0, proc.stdout
-        warned = set(re.findall(r'warning: (\w+): a widget class AssetGen cooks has no widget tree', proc.stdout))
-        proves('parent-classes.a-designer-layout-a-widget')
-        assert warned == {'UWtBare', 'UWtGameKid'}, proc.stdout
+    warned = set(re.findall(r'warning: (UWt\w+): a widget class AssetGen cooks has no widget tree', LOGS['Singles']))
+    proves('parent-classes.a-designer-layout-a-widget')
+    assert warned == {'UWtBare', 'UWtGameKid'}, LOGS['Singles']       # the Wt classes of tests/Singles.cpp
 
 
 widget_no_tree_warns()
@@ -15892,45 +15646,23 @@ def widget_animation():
 widget_tree()
 
 
-ACTOR_BIND_SRC = EDIT_HEAD + '''UE_MOD_PACKAGE("/Game/_ElytrasMods/ActorBind");
-class ABindMine : public AActor {
-public:
-  UE_COMPONENT(USphereComponent, Trigger);
-  int32 Hits;
-  ABindMine() { Trigger->OnComponentBeginOverlap.Add(this, &ABindMine::OnTouch); }
-  void OnTouch(UPrimitiveComponent *OverlappedComponent, AActor *OtherActor, UPrimitiveComponent *OtherComp,
-               int32 OtherBodyIndex, bool bFromSweep, const FHitResult &SweepResult) { Hits = Hits + 1; }
-};
-class ABindShot : public AProjectile {
-public:
-  int32 Stops;
-  ABindShot() { MovementComponent->OnProjectileStop.Add(this, &ABindShot::OnStop); }
-  void OnStop(const FHitResult &ImpactResult) { Stops = Stops + 1; }
-};
-'''
-
-
 def actor_bind():
     """`Comp->OnX.Add(this, &C::F)` in an actor's constructor is the editor's component-bound event: an entry of the
     class's ComponentDelegateBinding, listed in DynamicBindingObjects, which BindDynamicDelegates binds as the actor is
     made, finding the component by its property's name - the class's own UE_COMPONENT, or a native parent's. Without it
     nothing binds the handler and it never runs."""
-    tmp, out, _ = compile_to(ACTOR_BIND_SRC, 'ActorBind')
-    try:
-        proves('the-root-and.trigger-oncomponentbeginoverlap')
-        for cls, want in (('ABindMine', dict(ComponentPropertyName='Trigger', DelegatePropertyName='OnComponentBeginOverlap',
-                                             FunctionNameToBind='OnTouch')),
-                          ('ABindShot', dict(ComponentPropertyName='MovementComponent', DelegatePropertyName='OnProjectileStop',
-                                             FunctionNameToBind='OnStop'))):
-            p, ci = class_pkg(os.path.join(out, cls))
-            bound = [struct.unpack_from('<i', p.tag(ci, 'DynamicBindingObjects')['value'], 4)[0]]
-            assert [p.class_of(b) for b in bound] == ['ComponentDelegateBinding'] and p.exports[bound[0] - 1]['outer'] == ci + 1, cls
-            t = p.tag(bound[0] - 1, 'ComponentDelegateBindings')
-            got = [tag_values(p, bound[0] - 1, p.tags(bound[0] - 1, t['at'] + 4 + 49))]     # its one element
-            assert struct.unpack_from('<i', t['value'])[0] == 1 and got == [want], (cls, got)
-            keeps_invariants(os.path.join(out, cls))
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    proves('the-root-and.trigger-oncomponentbeginoverlap')
+    for cls, want in (('ABindMine', dict(ComponentPropertyName='Trigger', DelegatePropertyName='OnComponentBeginOverlap',
+                                         FunctionNameToBind='OnTouch')),
+                      ('ABindShot', dict(ComponentPropertyName='MovementComponent', DelegatePropertyName='OnProjectileStop',
+                                         FunctionNameToBind='OnStop'))):
+        p, ci = class_pkg(single(cls))
+        bound = [struct.unpack_from('<i', p.tag(ci, 'DynamicBindingObjects')['value'], 4)[0]]
+        assert [p.class_of(b) for b in bound] == ['ComponentDelegateBinding'] and p.exports[bound[0] - 1]['outer'] == ci + 1, cls
+        t = p.tag(bound[0] - 1, 'ComponentDelegateBindings')
+        got = [tag_values(p, bound[0] - 1, p.tags(bound[0] - 1, t['at'] + 4 + 49))]     # its one element
+        assert struct.unpack_from('<i', t['value'])[0] == 1 and got == [want], (cls, got)
+        keeps_invariants(single(cls))
     print("ok  ActorBind: an actor's Comp->OnX.Add(this, &C::F) is a ComponentDelegateBinding entry, own or native component")
 
 
@@ -15948,32 +15680,16 @@ def game_blueprint_kinds():
     compares the two names where the package is loaded already, and logs an Error on a mismatch (AsyncLoading.cpp
     1625-1677). UGkTab's parent is a game widget Blueprint, UGkKid's is UGkTab, which AssetGen cooks as a plain
     BlueprintGeneratedClass, and GkUser names a widget, an anim and an actor Blueprint in class defaults."""
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'GkKinds.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include "UeApi/Types.h"\n#include "UeApi/Engine.h"\n#include "UeApi/UMG.h"\n'
-                    '#include "UeApi/Game/ABP_SpiderHoarder_C.h"\n#include "UeApi/Game/BP_LiftPod_C.h"\n'
-                    '#include "UeApi/Game/UI_KPI_Tab_C.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/GkKinds");\n'
-                    'class UGkTab : public UI_KPI_Tab_C {};\n'
-                    'class UGkKid : public UGkTab {};\n'
-                    'class GkUser : public AActor {\npublic:\n'
-                    '  TSubclassOf<UUserWidget> Tab = UI_KPI_Tab_C::StaticClass();\n'
-                    '  TSubclassOf<UAnimInstance> Anim = ABP_SpiderHoarder_C::StaticClass();\n'
-                    '  TSubclassOf<AActor> Pod = BP_LiftPod_C::StaticClass();\n};\n')
-        out = os.path.join(tmp, 'FSD', 'Content', '_ElytrasMods', 'GkKinds')
-        os.makedirs(out)
-        proc = assetgen_compile([src, UEAPI, out])
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-
-        def row(cls, name):
-            p, _ = class_pkg(os.path.join(out, cls))
-            return next((im['class_package'], im['class_name']) for im in p.imports if im['name'] == name)
-        widget, plain = ('/Script/UMG', 'WidgetBlueprintGeneratedClass'), ('/Script/Engine', 'BlueprintGeneratedClass')
-        got = {'UGkTab': row('UGkTab', 'UI_KPI_Tab_C'), 'UGkKid': row('UGkKid', 'UGkTab_C'),
-               'Tab': row('GkUser', 'UI_KPI_Tab_C'), 'Anim': row('GkUser', 'ABP_SpiderHoarder_C'),
-               'Pod': row('GkUser', 'BP_LiftPod_C')}
-        assert got == {'UGkTab': widget, 'UGkKid': plain, 'Tab': widget,
-                       'Anim': ('/Script/Engine', 'AnimBlueprintGeneratedClass'), 'Pod': plain}, got
+    # tests/Singles.cpp
+    def row(cls, name):
+        p, _ = class_pkg(single(cls))
+        return next((im['class_package'], im['class_name']) for im in p.imports if im['name'] == name)
+    widget, plain = ('/Script/UMG', 'WidgetBlueprintGeneratedClass'), ('/Script/Engine', 'BlueprintGeneratedClass')
+    got = {'UGkTab': row('UGkTab', 'UI_KPI_Tab_C'), 'UGkKid': row('UGkKid', 'UGkTab_C'),
+           'Tab': row('GkUser', 'UI_KPI_Tab_C'), 'Anim': row('GkUser', 'ABP_SpiderHoarder_C'),
+           'Pod': row('GkUser', 'BP_LiftPod_C')}
+    assert got == {'UGkTab': widget, 'UGkKid': plain, 'Tab': widget,
+                   'Anim': ('/Script/Engine', 'AnimBlueprintGeneratedClass'), 'Pod': plain}, got
 
 
 game_blueprint_kinds()
@@ -16382,23 +16098,6 @@ def called(pkg, i):
     return out
 
 
-def compile_log(mod):
-    """What the compiler printed for tests/pending/<mod>.cpp: pending_asset keeps only a refusal's reason, and a
-    warning is what some of these gaps are closed by."""
-    with tempfile.TemporaryDirectory() as tmp:
-        return assetgen_compile([os.path.join(PENDING, mod + '.cpp'), UEAPI, tmp]).stdout
-
-
-def refused_naming(mod, *names):
-    """pending_asset(mod), or None when the compiler refused it naming one of `names`: for these gaps a refusal is
-    one right answer. A refusal for anything else still fails the test."""
-    try:
-        return pending_asset(mod)
-    except AssertionError as e:
-        if str(e).startswith('refused: ') and any(re.search(r'\b%s\b' % re.escape(n), str(e)) for n in names): return None
-        raise
-
-
 def repl_conditions():
     """What the engine reads off ReplConditions: every ELifetimeCondition a replicated variable names cooks as its UE
     4.27 value (CoreNetTypes.h 12-25; COND_-prefixed the same), on a CPF_Net property; a RepNotify struct variable is
@@ -16550,13 +16249,7 @@ refused('ReplObjectHost', '', 'ReplObject: the replicated variable A does nothin
         top='class ReplObject : public UObject {\n' + REPL_OBJ)
 refused('ReplObjectRpc', '', 'ReplRpcObject: the RPC S does nothing',
         top='class ReplRpcObject : public UObject {\npublic:\n  UE_SERVER void S() {}\n};\n')
-with tempfile.TemporaryDirectory() as _tmp:
-    _src = os.path.join(_tmp, 'ReplComponentCtl.cpp')
-    with open(_src, 'w', encoding='utf-8') as _f:
-        _f.write('#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/ReplComponentCtl");\n'
-                 'class ReplComponentCtl : public UActorComponent {\n' + REPL_OBJ)
-    _proc = assetgen_compile([_src, UEAPI, _tmp])
-    assert _proc.returncode == 0, _proc.stdout + _proc.stderr
+assert os.path.exists(single('ReplComponentCtl') + '.uasset')       # in tests/Singles.cpp
 print('ok  replication refusals: UE_REPLICATED on a struct member, replication on a UObject (a component compiles)')
 # The engine routes a call by the called UFunction's flags; an inline method is none, so its marker goes nowhere.
 for _mod, _mark in (('RpcInline', 'UE_SERVER'), ('AuthInline', 'UE_AUTHORITY_ONLY'), ('CosInline', 'UE_COSMETIC')):
@@ -16585,14 +16278,6 @@ def said(log, *patterns):
     """A 'warning:' or a refusal ('FAILED:') line of a compile log that matches every regex given, ignoring case."""
     lines = [l for l in log.splitlines() if re.search(r'\b(warning|FAILED):', l)]
     return any(all(re.search(p, l, re.I) for p in patterns) for l in lines)
-
-
-def says(mod, what, *patterns):
-    """A pending check: compiling tests/pending/<mod>.cpp warns (or refuses) on a line matching every pattern."""
-    def check():
-        out = latent_compile_log(os.path.join(PENDING, mod + '.cpp'))[1]
-        assert said(out, *patterns), 'nothing said %s: %s' % (what, ' | '.join(out.strip().splitlines()))
-    return check
 
 
 def latent_refusals():
@@ -16889,11 +16574,11 @@ def deferred_left():
     asked about: FinishSpawning recomposes it on purpose (Actor.cpp 3212-3232). The patterns start at a word, so the
     function names NoFinish / CompNoFinish do not match them themselves. The control: UberDeferGuard's Begin stores
     its deferred spawn in a member and Finish finishes it, which is not warned about."""
-    log = latent_compile_log(os.path.join(TESTS, 'DeferredLeft.cpp'))[1]
+    log = LOGS['DeferredLeft']
     for fn, what in (('NoFinish', r'\bfinish'), ('CompNoFinish', r'\bfinish'), ('CompManual', r'\battach')):
         assert said(log, r'DeferredLeft::%s\b' % fn, what), \
             'nothing said at %s: %s' % (fn, ' | '.join(log.strip().splitlines()))
-    held = latent_compile_log(os.path.join(TESTS, 'UberDeferGuard.cpp'))[1]
+    held = LOGS['UberDeferGuard']
     assert not said(held, r'\bdeferred\b'), 'a deferred spawn kept in a member warned: ' + held
     print('ok  DeferredLeft: an unfinished deferred spawn or component add, or a finish with another attachment, warns; '
           'one kept in a member does not')
@@ -17078,16 +16763,7 @@ def struct_slices():
     the object of a method the parent declares and a function's by-value parameter. A child with no conversion is
     refused, naming both."""
     proves('struct-conversions.ukismetinputlibrary-inputevent-iscontroldown-mouseevent')
-    tmp, out, _ = compile_to(EDIT_HEAD + '#include "UeApi/SlateCore.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/StructSlice");\n'
-                             'class StructSlice : public AActor {\npublic:\n'
-                             '  bool Native(const FPointerEvent &E) { return UKismetInputLibrary::InputEvent_IsControlDown(E); }\n'
-                             '  bool Sugar(const FPointerEvent &E) { return E.InputEvent_IsControlDown(); }\n'
-                             '  void Take(FInputEvent In) {}\n  void ByValue(const FKeyEvent &K) { Take(K); }\n'
-                             '  FInputEvent Held;\n'
-                             '  FInputEvent Returned(const FPointerEvent &M) { return M; }\n'
-                             '  void Assigned(const FPointerEvent &M) { Held = M; }\n'
-                             '  void Initialised(const FPointerEvent &M) { FInputEvent E = M; Take(E); }\n};\n', 'StructSlice')
-    base = os.path.join(out, 'StructSlice')
+    base = single('StructSlice')
     for fn, conv, arg, callee in (('Native', 'GetInputEventFromPointerEvent', 'E', "Function'InputEvent_IsControlDown'"),
                                   ('Sugar', 'GetInputEventFromPointerEvent', 'E', "Function'InputEvent_IsControlDown'"),
                                   ('ByValue', 'GetInputEventFromKeyEvent', 'K', r'LocalVirtualFunction\s+Take'),
@@ -17097,7 +16773,6 @@ def struct_slices():
         text = dump('walkscript.py', base, export_index(base, fn))
         assert re.search(r"Function'%s'\s*\n.*LocalOutVariable\s+%s@" % (conv, arg), text), (fn, text)
         assert not re.search(r"%s\s*\n.*Local\w*Variable\s+%s@" % (callee, arg), text), (fn, text)
-    shutil.rmtree(tmp, ignore_errors=True)
     proves('struct-conversions.take-motion')
     refused('SliceNoConv', '  void Take(const FInputEvent &E) {}\n  void F(const FMotionEvent &M) { Take(M); }\n',
             'Take argument 1 is an FMotionEvent where an FInputEvent is wanted', top='#include "UeApi/SlateCore.h"\n')
@@ -17490,6 +17165,21 @@ def keeps_invariants_but(base, game_root, pinned=pinned_elsewhere):
     assert not found, '%s breaks %s' % (os.path.basename(base), '; '.join('%s %s: %s' % f for f in found[:3]))
 
 
+def kept_body_reads_own_locals(mod, b, game):
+    """A kept game body (<Fn>__Vanilla, a byte copy of the replaced function) reads its parameters through its own
+    properties. The copy keeps the original's bytecode, whose EX_LocalVariable / EX_LocalOutVariable operands must be
+    re-owned: left naming the replaced function's properties (the operand's FFieldPath owner is resolved as written,
+    FieldPath.cpp:256-270), an out parameter is never found - the copy's frame records each out parameter under the
+    copy's own property (ScriptCore.cpp:851-906, the list null-terminated), and execLocalOutVariable walks it for the
+    replaced function's, off its end (2170-2185, checkSlow only): the Parent:: call crashes the game. RpcKeep
+    (ClientPing(int32 Seq)) and GruntKeep (GetEnemySpawnedCount(int& SpawnCount), --game) keep bodies that read a
+    parameter; called on the packages edit_invariants_suite and edit_invariants_game compile, local_operands must find
+    nothing new on either, pinned or not."""
+    assert any(e['name'].endswith('__Vanilla') for e in invariants.Package(b).exports), (mod, 'no kept body')
+    found = edit_findings(b, game, {'local_operands'})
+    assert not found, '; '.join('%s %s: %s' % (mod, f[1], f[2]) for f in found)
+
+
 def function_facts(base, name):
     """What the engine reads off a class's function `name`: whether the class lists it in Children and in FuncMap
     under its own name, its SuperStruct as the export header and the payload give it, its flags."""
@@ -17562,9 +17252,13 @@ def edit_invariants_suite():
     kept body overriding nothing and routed nowhere, the override naming the native function it overrides."""
     for mod, game, path, body in suite_edit_cases():
         with tempfile.TemporaryDirectory() as tmp:
-            proc, content = compile_edit(tmp, mod, EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s' % (mod, body), game)
-            assert proc.returncode == 0, mod + ':\n' + proc.stdout + proc.stderr
-            own = os.path.join(content, '_ElytrasMods', mod)
+            if mod in EDIT_TWINS:                       # edits() compiled this edit already (keep_edit_twin)
+                own_mod, content = EDIT_TWINS[mod]
+            else:
+                proc, content = compile_edit(tmp, mod, EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s' % (mod, body), game)
+                assert proc.returncode == 0, mod + ':\n' + proc.stdout + proc.stderr
+                own_mod = mod
+            own = os.path.join(content, '_ElytrasMods', own_mod)
             written = [os.path.join(dp, f[:-len('.uasset')]) for dp, _, fs in os.walk(content) for f in fs if f.endswith('.uasset')]
             edited = [w for w in written if not w.startswith(own + os.sep)]
             proves('building-edits.assetgen-compile-source-ueapi')
@@ -17588,6 +17282,7 @@ def edit_invariants_suite():
                 assert tick['child'] and tick['funcmap'] and tick['header_super'] == tick['super'] == '/Script/Engine.Actor:ReceiveTick', tick
                 assert twice['child'] and twice['funcmap'] and twice['header_super'] is twice['super'] is None, twice
             if mod == 'RpcKeep':
+                kept_body_reads_own_locals(mod, b, game)
                 kept, rpc = function_facts(b, 'ClientPing__Vanilla'), function_facts(b, 'ClientPing')
                 assert kept['child'] and kept['funcmap'] and kept['super'] is None and not kept['flags'] & (FUNC_NETFUNCFLAGS | 0x80000000), kept
                 assert rpc['flags'] & FUNC_NETFUNCFLAGS == 0x01000040 and rpc['child'] and rpc['funcmap'], rpc
@@ -17788,6 +17483,7 @@ def edit_invariants_game():
             b = os.path.join(content, 'Enemies', 'Spider', 'Grunt', 'ENE_Spider_Grunt_Normal')
             assert cdo_ends_at_serial_size(b), (mod, 'the edited CDO does not end at its SerialSize')
             if mod == 'GruntKeep':
+                kept_body_reads_own_locals(mod, b, GAME)
                 kept = function_facts(b, 'GetEnemySpawnedCount__Vanilla')
                 assert kept['child'] and kept['funcmap'] and kept['super'] is None and kept['header_super'] is None, kept
                 was = function_facts(os.path.join(GAME, *GRUNT_PKGS[1].split('/')), 'GetEnemySpawnedCount')
@@ -17795,29 +17491,6 @@ def edit_invariants_game():
     print('ok  S38 on the game: the grunt\'s default, component, path and asset edits and a function replaced with and '
           'without its game body add no invariants.py finding to the game\'s packages; the kept body is listed, '
           'overriding nothing; each edited CDO ends at its SerialSize')
-
-
-def kept_body_locals():
-    """A kept game body (<Fn>__Vanilla, a byte copy of the replaced function) reads its parameters through its own
-    properties. The copy keeps the original's bytecode, whose EX_LocalVariable / EX_LocalOutVariable operands must be
-    re-owned: left naming the replaced function's properties (the operand's FFieldPath owner is resolved as written,
-    FieldPath.cpp:256-270), an out parameter is never found - the copy's frame records each out parameter under the
-    copy's own property (ScriptCore.cpp:851-906, the list null-terminated), and execLocalOutVariable walks it for the
-    replaced function's, off its end (2170-2185, checkSlow only): the Parent:: call crashes the game. GruntKeep
-    (GetEnemySpawnedCount(int& SpawnCount), --game) and RpcKeep (ClientPing(int32 Seq)) keep bodies that read a
-    parameter; local_operands must find nothing on either."""
-    cases = [('RpcKeep', os.path.join(ROOT, 'ReplTest', 'FSD', 'Content'), '_ElytrasMods/ReplTest/ReplTest', RPC_KEEP)]
-    if GAME and os.path.exists(os.path.join(UEAPI, 'Game', 'ENE_Spider_Grunt_Normal_C.h')):
-        cases.insert(0, ('GruntKeep', GAME, GRUNT_PKGS[1], GRUNT + GRUNT_KEEP))
-    found = []
-    for mod, game, rel, body in cases:
-        with tempfile.TemporaryDirectory() as tmp:
-            proc, content = compile_edit(tmp, mod, EDIT_HEAD + 'UE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n%s' % (mod, body), game)
-            assert proc.returncode == 0, mod + ':\n' + proc.stdout + proc.stderr
-            b = os.path.join(content, *rel.split('/'))
-            assert any(e['name'].endswith('__Vanilla') for e in invariants.Package(b).exports), (mod, 'no kept body')
-            found += ['%s %s: %s' % (mod, f[1], f[2]) for f in edit_findings(b, game, {'local_operands'})]
-    assert not found, '; '.join(found)
 
 
 def added_tick_can_tick():
@@ -18004,7 +17677,6 @@ def class_default_edits():
 if not globals().get('EDITS_EXPLORE'):     # set by the dev loop's exploration driver, which reuses the cases above
     edit_invariants_suite()
     edit_invariants_game()
-    kept_body_locals()
     print('ok  S38: a kept game body (<Fn>__Vanilla) reads its parameters, an out parameter included, through its own '
           'properties, not the replaced function\'s')
     added_tick_can_tick()
@@ -18370,7 +18042,6 @@ ROW_REFUSALS = [
     ('sharing-a-class.ue-class-game-mymods-turrets-3', 'UcBad2', '  UE_CLASS("/Game/_ElytrasMods/UcBad2/UcBad2", "UcBad2");\n  int32 X;\n',
      'cooking it here requires', ''),
     ('member-variables.uint16-w', 'U16', '  uint16 W;\n', 'unimplemented property W: uint16', ''),
-    ('member-variables.uint16-w', 'Dbl', '  double D;\n', 'unimplemented property D: double', ''),
     ('variable-types.uint32-mask', 'U32', '  uint32 Mask;\n', 'unimplemented property Mask: uint32', ''),
     ('variable-types.double-d', 'Dbl2', '  double D;\n', 'unimplemented property D: double', ''),
     ('member-variables.a-member-whose-type-is', 'FwdMem', '  class BP_Nothing_C *P;\n', 'is only forward-declared here - #include "UeApi/Game/', 'class BP_Nothing_C;\n'),
@@ -18380,14 +18051,12 @@ ROW_REFUSALS = [
      'class UMoodDef : public UDataAsset {\npublic:\n  int32 Mood;\n};\nUMoodDef GlobalDef;\n'),
     ('namespace-scope.extern-int32-shared', 'ExtG', '  int32 F() { return Shared; }\n', 'declared extern but not defined in this source', 'extern int32 Shared;\n'),
     ('globals-across-sources.extern-int32-counter', 'ExtC', '  int32 F() { return Counter + 1; }\n', 'declared extern but not defined in this source', 'extern int32 Counter;\n'),
-    ('casts-and-class.a-b', 'ObjLt', '  bool F(AActor *A, AActor *B) { return A < B; }\n', 'unimplemented binary operator < on ObjectObject', ''),
+    ('casts-and-class.a-b|comparisons.a-b', 'ObjLt', '  bool F(AActor *A, AActor *B) { return A < B; }\n', 'unimplemented binary operator < on ObjectObject', ''),
     ('number-conversions.uint8-x', 'F2U8', '  uint8 F(float X) { return (uint8)X; }\n', 'no Kismet conversion from float to uint8', ''),
     ('joining-strings.a-n-b', 'StrJoin', '  FString F(int32 N) { return "a" + N + "b"; }\n', 'invalid operands to binary expression', ''),
     ('converting-strings.fname-n-big', 'NameBig', '  FName F(int64 Big) { FName N = Big; return N; }\n', "conversion from 'int64' (aka 'long long') to 'FName' is ambiguous", ''),
     ('comparing-and-testing.a-b-3', 'StrLt', '  bool F(FString A, FString B) { return A < B; }\n', 'invalid operands to binary expression', ''),
-    ('constants-and-constant.tarray-int32-rolls', 'RollDef', '  TArray<int32> Rolls = {UKismetMathLibrary::RandomInteger(3)};\n',
-     'a default is a value known when the mod is built', ''),
-    ('copies-and-braced.tarray-int32-rolls', 'RollDef2', '  TArray<int32> Rolls = {UKismetMathLibrary::RandomInteger(3)};\n',
+    ('constants-and-constant.tarray-int32-rolls|copies-and-braced.tarray-int32-rolls', 'RollDef', '  TArray<int32> Rolls = {UKismetMathLibrary::RandomInteger(3)};\n',
      'a default is a value known when the mod is built', ''),
     ('consteval-functions.fnv-name', 'FnvRun', '  int32 F(int32 N) { return Fnv(N); }\n', 'is not a constant expression', ROW_FNV),
     ('constexpr-and-consteval.runtime-only', 'CxRandom', '  int32 R = UKismetMathLibrary::RandomInteger(3);\n',
@@ -18421,7 +18090,6 @@ ROW_REFUSALS = [
     ('container-methods.getitems-add-3', 'TempAdd', '  TArray<int32> Items;\n  TArray<int32> GetItems() { return Items; }\n  void F() { GetItems().Add(3); }\n',
      'a container operation needs a variable, not a computed value', ''),
     ('arithmetic.id-count', 'I64Mod', '  int64 F(int64 Id, int64 Count) { return Id % Count; }\n', 'unimplemented binary operator % on Int64Int64', ''),
-    ('comparisons.a-b', 'ObjLt2', '  bool F(AActor *A, AActor *B) { return A < B; }\n', 'unimplemented binary operator < on ObjectObject', ''),
     ('validity-and-comparison.a-b', 'ObjLt3', '  bool F(AActor *A, AActor *B) { return A >= B; }\n', 'unimplemented binary operator >= on ObjectObject', ''),
     ('logical-operators-and.c-left-right-5', 'CondAssign', '  int32 Left;\n  int32 Right;\n  void F(bool C) { (C ? Left : Right) = 5; }\n',
      'assignment to ConditionalOperator', ''),
@@ -18453,10 +18121,8 @@ ROW_REFUSALS = [
      'called on another object (only this)', ''),
     ('declaring-components.ue-component-utexture2d-icon', 'CompTex', '  UE_COMPONENT(UTexture2D, Icon);\n', 'is not a UActorComponent', ''),
     ('declaring-components.ue-component-3', 'CompNonActor', '  UE_COMPONENT(UStaticMeshComponent, Hull);\n', 'only an actor has a construction script', '', 'UActorComponent'),
-    ('declaring-components.ue-component-4', 'CompIface', '', 'an interface cannot declare a UE_COMPONENT',
+    ('declaring-components.ue-component-4|declaring-an-interface.ue-component', 'CompIface', '', 'an interface cannot declare a UE_COMPONENT',
      'class ICompIface {\npublic:\n  UE_INTERFACE;\n  UE_COMPONENT(UStaticMeshComponent, Hull);\n};\n'),
-    ('declaring-an-interface.ue-component', 'CompIface2', '', 'an interface cannot declare a UE_COMPONENT',
-     'class ICompIface2 {\npublic:\n  UE_INTERFACE;\n  UE_COMPONENT(UStaticMeshComponent, Hull);\n};\n'),
     ('widget-layouts.grid-addchildtogrid-cell-1-2', 'GridAdd', '  UE_WIDGET(UGridPanel, Grid);\n  UE_WIDGET(UButton, Cell);\n  GridAdd() { Grid->AddChildToGrid(Cell, 1, 2); }\n',
      "the slot's other values are its setters'", '', 'UUserWidget'),
     ('widget-layouts.ue-widget-3', 'WidgetActor', '  UE_WIDGET(UVerticalBox, Box);\n', "a UE_WIDGET is a widget of a UUserWidget's tree", ''),
@@ -18564,17 +18230,46 @@ def row_compile(mod, text):
         return assetgen_compile([src, UEAPI, tmp])
 
 
+ROW_CLANG_GROUPS = (     # ROW_REFUSALS rows clang refuses (one error each, the With* two or three), in two compiles
+    ('StrJoin', 'NameBig', 'StrLt', 'FnvRun', 'ConstAssign', 'VecPlusEq', 'VecNeg', 'RotPlus', 'StructEq', 'RotToVec',
+     'ArrEmpty', 'ArrSort', 'ArrPop', 'SetIdx', 'FMathUse'),
+    ('NewObjActor', 'ObjClass', 'DispIsBound', 'HandlerConst', 'KeyStr', 'BindKey', 'WithType', 'WithNone', 'WithOdd',
+     'WithOther'))
+
+
+ROW_WARN_TOGETHER = ('CxNever', 'I64F', 'RootScale', 'RpcRef')    # CxNeverChain calls Bad: it would say CxNever's warning too
+
+
+def row_warnings():
+    """Each ROW_WARNINGS source builds, warning with its row's message. The rows of ROW_WARN_TOGETHER are one compile:
+    each message names what only its own class has (Bad, an int64 cast, a root's scale, an RPC's reference parameter)."""
+    def warned(proc, why):
+        return proc.returncode == 0 and any('warning:' in l and why in l for l in proc.stdout.splitlines())
+    rows = [r for r in ROW_WARNINGS if r[1] in ROW_WARN_TOGETHER]
+    assert len(rows) == len(ROW_WARN_TOGETHER) and all(len(r) == 5 for r in rows), rows
+    proc = row_compile('RowWarn', ROW_HEAD % 'RowWarn' + ''.join(
+        '%sclass %s : public AActor {\npublic:\n%s};\n' % (top, mod, body) for rid, mod, body, why, top in rows))
+    for rid, mod, body, why, top in rows:
+        assert warned(proc, why), (rid, mod, proc.stdout)
+    for rid, mod, text, why in row_sources([r for r in ROW_WARNINGS if r[1] not in ROW_WARN_TOGETHER]):
+        proc = row_compile(mod, text)
+        assert warned(proc, why), (rid, mod, proc.stdout)
+
+
 def row_refusals():
-    for rid, mod, text, why in row_sources(ROW_REFUSALS):
+    rows = {r[1]: r for r in ROW_REFUSALS}
+    for n, group in enumerate(ROW_CLANG_GROUPS):
+        for mod in group:
+            assert len(rows[mod]) == 5 and not rows[mod][2].startswith('#include'), (mod, 'not a class body over AActor')
+        refused_together('RowClang%d' % n, [(mod, rows[mod][2], re.escape(rows[mod][3]), rows[mod][4]) for mod in group])
+    grouped = {m for g in ROW_CLANG_GROUPS for m in g}
+    for rid, mod, text, why in row_sources([r for r in ROW_REFUSALS if r[1] not in grouped]):
         proc = row_compile(mod, text)
         out = proc.stdout + proc.stderr           # clang's diagnostics are on stderr
         assert proc.returncode != 0 and why in out, (rid, mod, out)
-    for rid, mod, text, why in row_sources(ROW_WARNINGS):
-        proc = row_compile(mod, text)
-        warned = [l for l in proc.stdout.splitlines() if 'warning:' in l and why in l]
-        assert proc.returncode == 0 and warned, (rid, mod, proc.stdout)
+    row_warnings()
     print('ok  %d REFERENCE rows name a refusal or a warning: each source is refused (or built, warning) with the row\'s message'
-          % len({r[0] for r in ROW_REFUSALS + ROW_WARNINGS}))
+          % len({i for r in ROW_REFUSALS + ROW_WARNINGS for i in r[0].split('|')}))
 
 
 proves('arithmetic.id-count', 'binding-handlers.onhit-isbound', 'blueprint-classes.class-x-public-anotincluded',
@@ -18866,24 +18561,9 @@ const_objects()
 
 def audit_leftovers():
     import tempfile
-    names = ['Zed', 'Alpha', 'Mid', 'Beta', 'Yaw', 'Cee', 'Xi', 'Dee']
-    head = '#include "UeApi/Types.h"\n#include "UeApi/FSD.h"\nUE_MOD_PACKAGE("/Game/_ElytrasMods/%s");\n'
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'KeyOrder.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write(head % 'KeyOrder' + ''.join('const FKey k%s = FKey{"LeftShfit"};\n' % n for n in names)
-                    + 'class KeyOrder : public AActor {\npublic:\n  int32 F() { return 1; }\n};\n')
-        proc = assetgen_compile([src, UEAPI, tmp])
-        assert proc.returncode == 0, proc.stdout
-        assert re.findall(r'warning: k(\w+): FKey\{"LeftShfit"\}', proc.stdout) == names, proc.stdout
-        src = os.path.join(tmp, 'LowestOverMinusOne.cpp')
-        with open(src, 'w', encoding='utf-8') as f:
-            f.write(head % 'LowestOverMinusOne' + 'class LowestOverMinusOne : public AActor {\npublic:\n'
-                    '  int64 Quot() { return (-9223372036854775807LL - 1) / -1; }\n'
-                    '  int64 Near() { return (-9223372036854775807LL) / -1; }\n};\n')       # folds: the largest int64
-        proc = assetgen_compile([src, UEAPI, tmp])
-        assert proc.returncode == 0, (proc.returncode, proc.stdout)
-        assert run(os.path.join(tmp, 'LowestOverMinusOne'), 'Near')[0] == 2**63 - 1
+    names = ['Zed', 'Alpha', 'Mid', 'Beta', 'Yaw', 'Cee', 'Xi', 'Dee']       # KeyOrder's, in tests/Singles.cpp
+    assert re.findall(r'warning: k(\w+): FKey\{"LeftShfit"\}', LOGS['Singles']) == names, LOGS['Singles']
+    assert run(single('LowestOverMinusOne'), 'Near')[0] == 2**63 - 1
     print('ok  AuditLeftovers: FKey warnings of constants come in source order; the lowest int64 over -1 compiles, unfolded')
 
 
@@ -19039,34 +18719,35 @@ row_std()
 # Each now says so with a warning; a method defined out of line, an interface's and a path under another mod's root do not.
 
 def silent_drops():
+    """What compiles yet would be lost in game is warned about, each in one compile that warns (DropWarn); what would
+    not be lost compiles with no warning at all, each in one quiet compile (DropQuiet). Every check names its class."""
     def built(mod, text):
         proc = row_compile(mod, text)
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        return [l for l in proc.stdout.splitlines() if 'warning:' in l]
+        return proc.stdout, [l for l in proc.stdout.splitlines() if 'warning:' in l]
     body = 'class %s : public AActor {\npublic:\n  int32 Used() { return 1; }\n  int32 Helper(int32 X);\n};\n'
-    lost = built('DropUndef', ROW_HEAD % 'DropUndef' + body % 'DropUndef')
-    assert any('DropUndef::Helper' in l and 'defined nowhere this build compiles' in l for l in lost), lost
-    assert not built('DropDefined', ROW_HEAD % 'DropDefined' + body % 'DropDefined' + 'int32 DropDefined::Helper(int32 X) { return X; }\n')
-    assert not built('DropIface', ROW_HEAD % 'DropIface' + 'class IDropIface {\npublic:\n  UE_INTERFACE;\n  void Aim();\n};\n'
-                     'class DropIface : public AActor, public IDropIface {\npublic:\n  void Aim() {}\n};\n')
     real = 'class Real : public AActor {\npublic:\n  int32 X;\n};\n'
     moved = 'class Moved : public AActor {\npublic:\n  UE_CLASS("%s", "Moved_C");\n  int32 Y;\n};\n'
-    warned = built('Moved', ROW_HEAD % 'Moved' + real + moved % '/Game/_ElytrasMods/Moved/Sub/Moved')
-    assert any('UE_CLASS' in l and "this mod's own" in l and '/Game/_ElytrasMods/Moved/Moved' in l for l in warned), warned
-    assert not built('Moved', ROW_HEAD % 'Moved' + real + moved % '/Game/_ElytrasMods/OtherMod/Moved')
     # Another mod's static member template: its instantiation is that package's function only if its own mod made it.
-    proves('templates.static-member-template')
     lib = ('class StTplLib : public UBlueprintFunctionLibrary {\npublic:\n  UE_CLASS("/Game/_ElytrasMods/StTplOwner/StTplLib", "StTplLib_C");\n'
            '  template <class T> static T Get(T V) { return V + V; }\n};\n')
     user = 'class StTplUser : public AActor {\npublic:\n  int32 F() { return StTplLib::Get<int32>(3); }\n};\n'
-    warned = built('StTplUser', ROW_HEAD % 'StTplUser' + lib + user)
+    _, warned = built('DropWarn', ROW_HEAD % 'DropWarn' + body % 'DropUndef' + real + moved % '/Game/_ElytrasMods/DropWarn/Sub/Moved'
+                      + lib + user)
+    assert any('DropUndef::Helper' in l and 'defined nowhere this build compiles' in l for l in warned), warned
+    assert any('UE_CLASS' in l and "this mod's own" in l and '/Game/_ElytrasMods/DropWarn/Moved' in l for l in warned), warned
+    proves('templates.static-member-template')
     assert any('StTplLib::Get__int32' in l and 'only if a source of that mod instantiates it' in l for l in warned), warned
     # A text read's view struct is made in the mod's own package, as FDeref is: no warning, no other mod's pak.
     proves('helper-code-you.ftext-addr')
-    proc = row_compile('ReadTextMod', ROW_HEAD % 'ReadTextMod' + ROW_INTRIN
-                       + 'class ReadTextMod : public AActor {\npublic:\n  FText F(int64 A) { return __ReadText__(A); }\n};\n')
-    assert proc.returncode == 0 and 'FDerefTextView' in proc.stdout and 'warning:' not in proc.stdout, proc.stdout
-    assert 'ReadProperty/FDerefTextView' not in proc.stdout, proc.stdout
+    out, warned = built('DropQuiet', ROW_HEAD % 'DropQuiet' + ROW_INTRIN + body % 'DropDefined'
+                        + 'int32 DropDefined::Helper(int32 X) { return X; }\n'
+                        + 'class IDropIface {\npublic:\n  UE_INTERFACE;\n  void Aim();\n};\n'
+                        'class DropIface : public AActor, public IDropIface {\npublic:\n  void Aim() {}\n};\n'
+                        + real + moved % '/Game/_ElytrasMods/OtherMod/Moved'
+                        + 'class ReadTextMod : public AActor {\npublic:\n  FText F(int64 A) { return __ReadText__(A); }\n};\n')
+    assert not warned and 'FDerefTextView' in out, out
+    assert 'ReadProperty/FDerefTextView' not in out, out
     print('ok  a method no compiled source defines, and a UE_CLASS path under the mod\'s own root that is not the class\'s, are warned about')
 
 
