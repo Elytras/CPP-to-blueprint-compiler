@@ -219,7 +219,7 @@ def params_of(base, function, flag=0x80):
     exports = uasset_io.load(base)[5]
     idx = next(i for i, e in enumerate(exports) if e['name'] == function)
     out = tool_output('dumpstruct.py', base, idx)
-    found = re.findall(r'^\s+\w+Property (\w*) .*? flags=(0x[0-9a-fA-F]+)', out, re.M)
+    found = re.findall(r'^\s+\w+Property (.*?) ?objflags=.*? flags=(0x[0-9a-fA-F]+)', out, re.M)   # `A>B`, `Half of`
     return [name for name, flags in found if int(flags, 16) & flag and not int(flags, 16) & 0x400]
 
 
@@ -235,7 +235,7 @@ def props_of(base, function, _cache={}):
         idx = next(i for i, e in enumerate(exports) if e['name'] == function)
         out = tool_output('dumpstruct.py', base, idx)
         _cache[base, function] = dict((n, 'ByteProperty' if (t, size) == ('EnumProperty', '1') else t)
-                                      for t, n, size in re.findall(r'^  (\w+Property) (\w+) \S+ \S+ size=(\d+)', out, re.M))
+                                      for t, n, size in re.findall(r'^  (\w+Property) (.+?) objflags=\S+ \S+ size=(\d+)', out, re.M))
     return _cache[base, function]
 
 

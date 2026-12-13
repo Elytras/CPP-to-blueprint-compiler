@@ -493,7 +493,8 @@ bool FApiWriter::Write(const std::string& OutDir, std::string* Err)
                and the compiler appends the matching parm last plus MD_WorldContext. Carrying our
                own leaves a visible pin on every call node - and naming it __WorldContext trips the
                ensure. It is last in the cooked signature too, so the layouts still line up. */
-            if ((Fn.Flags & FUNC_Static) && Prop.Name.compare(0, 12, "WorldContext") == 0) continue;
+            if ((Fn.Flags & FUNC_Static) && (Prop.Name.compare(0, 12, "WorldContext") == 0 || Prop.Name == "__WorldContext"))
+                continue;   // __WorldContext: a parameter marker gives the editor's own name
             FPinDef Pin;
             Pin.Name = Prop.Name;
             MakeGuid(Class.AssetName + "." + Fn.Name + "." + Prop.Name, Pin.Guid);

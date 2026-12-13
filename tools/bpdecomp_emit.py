@@ -285,6 +285,12 @@ def func_exports(a):
     return out
 
 
+def param_ident(name):
+    """A parameter's C++ name: the editor's hidden `__WorldContext` is `WorldContextObject`, which AssetGen takes for the
+    world context; anything else as ident() spells it."""
+    return 'WorldContextObject' if name == '__WorldContext' else ident(name)
+
+
 def signature(run, a, i, st, name=None, cls_prefix=None, static=None):
     """`Ret Name(params)` of function export i, and the return property's name."""
     ret, ps, retname = 'void', [], None
@@ -295,8 +301,7 @@ def signature(run, a, i, st, name=None, cls_prefix=None, static=None):
         if p.flags & CPF_OutParm and not p.flags & CPF_ConstParm: ty += '&'
         elif p.flags & CPF_ReferenceParm or (p.flags & CPF_OutParm and p.flags & CPF_ConstParm):
             ty = '%s const&' % ty if ty.endswith('*') else 'const %s&' % ty
-        pname = 'WorldContextObject' if p.name == '__WorldContext' else ident(p.name)
-        ps.append('%s %s' % (ty, pname))
+        ps.append('%s %s' % (ty, param_ident(p.name)))
     fname = (cls_prefix + '::' if cls_prefix else '') + ident(name or a.pkg.exports[i]['name'])
     return '%s %s(%s)' % (ret, fname, ', '.join(ps)), retname, ret
 
@@ -881,6 +886,9 @@ class ClassEmit:
             pre += 'UE_SERVER ' if f & FUNC_NetServer else 'UE_CLIENT ' if f & FUNC_NetClient else 'UE_MULTICAST '
             if f & FUNC_NetReliable: pre += 'UE_RELIABLE '
         if f & FUNC_Static: pre += 'static '
+        # A return node's pin is an output alone (OutParm, no ReferenceParm), where `T&` alone is an input by reference.
+        pre = ''.join('UE_OUT(%s);\n    ' % param_ident(p.name) for p in st.props if p.flags & CPF_OutParm
+                      and not p.flags & (CPF_ReferenceParm | CPF_ConstParm | CPF_ReturnParm)) + pre
         post = ' const' if f & FUNC_Const and not f & FUNC_Static and st.super else ''
         if f & FUNC_Const and not st.super and not f & FUNC_Static: s.const_dropped.append(decl.split('(')[0])
         access = 'private' if f & FUNC_Private else 'protected' if f & FUNC_Protected else 'public'
@@ -921,15 +929,22 @@ class ClassEmit:
             s.methods.append(('private', 'void %s();' % name, B.render(B.tidy(helper))))
         return list(extra_first) + decls + lines
 
-    def mark_function_name(s, i):
+    def mark_function_name(s, i, st):
         """A function the editor named with what C++ cannot spell (`Compare Function`) keeps that name through its
-        `__UeName` marker: callers find a Blueprint function by name, and an interface's implementations by its."""
+        `__UeName` marker: callers find a Blueprint function by name, and an interface's implementations by its. Each
+        parameter signature() respells keeps its own the same way (`Compare_Function__A_B__UeName = "A>B"`), the hidden
+        `__WorldContext` too, so an editor Blueprint overriding the recompiled function finds its pins."""
         name = s.pkg.exports[i]['name']
         if ident(name) != name:
             s.markers.append('static constexpr const char* %s__UeName = %s;' % (ident(name), B.cstring(name)))
+        for p in st.props:
+            if not p.flags & CPF_Parm or p.flags & CPF_ReturnParm: continue
+            if param_ident(p.name) != p.name:
+                s.markers.append('static constexpr const char* %s__%s__UeName = %s;'
+                                 % (ident(name), param_ident(p.name), B.cstring(p.name)))
 
     def plain_method(s, i, st):
-        s.mark_function_name(i)
+        s.mark_function_name(i, st)
         decl, retname, rettype = signature(s.run, s.a, i, st)
         access, pre, post = s.flags_decl(st, decl)
         stmts = s.pkg.script(i)
@@ -939,14 +954,14 @@ class ClassEmit:
 
     def event_method(s, i, st, ev, split, reached, shared, kept):
         entry, copies = ev
-        s.mark_function_name(i)
+        s.mark_function_name(i, st)
         decl, retname, rettype = signature(s.run, s.a, i, st)
         access, pre, post = s.flags_decl(st, decl)
         frame = {fv: ident(fv) for fv in kept}
         first = ['    static %s %s;   // kept between calls' % (s.run.types.of(s.pkg, s.cx.frame_props[fv], s.a), ident(fv))
                  for fv in sorted(kept)]
         for fv, param in copies.items():
-            pid = 'WorldContextObject' if param == '__WorldContext' else ident(param)
+            pid = param_ident(param)
             if fv in shared: first.append('    %s = %s;' % (ident(fv), pid))
             else: frame[fv] = pid
         for fv in shared: frame.setdefault(fv, ident(fv))

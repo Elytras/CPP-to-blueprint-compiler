@@ -2656,6 +2656,7 @@ private:
         return It == LocalRename.end() ? Name(Decl) : It->second;
     }
     std::map<std::string, std::string> LocalRename;                     // decl id -> an inlined local's unique name
+    std::map<std::string, std::string> ParmUeNames;                     // the last LowerParams: parm decl id -> `__UeName`
     std::map<std::string, std::string> LocalNameOwner;                  // a function's lower-cased local name -> its decl id
     std::map<std::string, FArgIR> ParmConst;                            // decl id -> the constant an inlined parameter is
     std::vector<std::pair<std::string, std::string>> InlineResults;     // per expansion in progress: result local, type
@@ -21786,6 +21787,7 @@ bool FCompiler::LowerParams(const Json& M, const std::string& Fn, FBlueprintClas
 {
     CurrentOutParms.clear();
     SingleParms.clear();
+    ParmUeNames.clear();
     bool bOk = true;
     /* A parameter the source leaves unnamed is named P<its index>, `_` added while another has that name, as the
        editor names every pin and SynthesizeForwarders names the override's: an empty name is None once loaded, and
@@ -21829,11 +21831,25 @@ bool FCompiler::LowerParams(const Json& M, const std::string& Fn, FBlueprintClas
             const auto Out = Owner->OutputParams.find(Fn);
             return Out != Owner->OutputParams.end() && Out->second.count(Index - 1) != 0;
         };
-        for (const FRecord* A = Cur; A && !bOutputOnly; A = A->Base.empty() ? nullptr : Find(A->Base))
+        /* `<Fn>__<Parm>__UeName` in the declaring class's UeMarkers: a name C++ cannot spell (DRGLib's `A>B`), found as
+           UE_OUT is, by the declaration's parameter at this place, so an override and an implementation take it. */
+        std::string UeParm;
+        auto MarkedName = [&](const FRecord* Owner) {
+            if (!Owner || !UeParm.empty()) return;
+            const auto D = Owner->Methods.find(Fn);
+            const Json* P = D == Owner->Methods.end() ? nullptr : ParmDeclAt(*D->second, Index - 1);
+            if (const auto U = Owner->UeNames.find(Fn + "__" + (P ? Name(*P) : PName)); U != Owner->UeNames.end()) UeParm = U->second;
+        };
+        for (const FRecord* A = Cur; A; A = A->Base.empty() ? nullptr : Find(A->Base))
         {
-            bOutputOnly = MarkedOutput(A);
+            bOutputOnly = bOutputOnly || MarkedOutput(A);
+            MarkedName(A);
             for (const std::string& Interface : A->Interfaces)
-                for (const FRecord* Decl : InterfaceChain(Find(Interface))) bOutputOnly = bOutputOnly || MarkedOutput(Decl);
+                for (const FRecord* Decl : InterfaceChain(Find(Interface)))
+                {
+                    bOutputOnly = bOutputOnly || MarkedOutput(Decl);
+                    MarkedName(Decl);
+                }
         }
         if (bOutputOnly && (!bOutParm || bConstRef))
         {
@@ -21847,6 +21863,11 @@ bool FCompiler::LowerParams(const Json& M, const std::string& Fn, FBlueprintClas
                 printf("  warning: %s::%s overrides an RPC, so it takes %s by value: what it writes there stays in it\n",
                        Cur->CppName.c_str(), Fn.c_str(), PName.c_str());
             bOutParm = false;
+        }
+        if (!UeParm.empty())
+        {
+            PName = UeParm;
+            ParmUeNames[C.value("id", std::string())] = UeParm;     // the body's reads and writes (LocalRename)
         }
         const uint64 Flags = bOutParm ? uint64(CPF_OutParm | (bOutputOnly ? 0 : CPF_ReferenceParm)
                                                | (bConstRef ? CPF_ConstParm : 0)) : 0;
@@ -26237,8 +26258,13 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         std::vector<FPropertyDef> Params;
         if (!LowerParams(M, Fn.Name, Params)) return false;
         CurrentWco.clear();
-        for (const std::string& PName : ParmNames(M))
-            if (IsStaticDecl(Decl) && CurrentWco.empty() && IsWcoName(PName)) CurrentWco = PName;
+        /* Found by its C++ name; read by its cooked one, `__WorldContext` as the editor names it, by a marker. */
+        if (IsStaticDecl(Decl))
+            ForEach(M, [&](const Json& C) {
+                if (Kind(C) != "ParmVarDecl" || !CurrentWco.empty() || !IsWcoName(Name(C))) return;
+                const auto U = ParmUeNames.find(C.value("id", std::string()));
+                CurrentWco = U == ParmUeNames.end() ? Name(C) : U->second;
+            });
 
         /* UE finds the return property by the exact name "ReturnValue". */
         const std::string FnQual = M["type"].value("qualType", std::string());
@@ -26306,7 +26332,7 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         ArrayView.clear();
         RefAlias.clear();
         RefPlace.clear();
-        LocalRename.clear();
+        LocalRename = ParmUeNames;      // a parameter cooked under its marker's name is read and written by it
         LocalNameOwner.clear();
         if (Fn.Def)
             ForEach(*Fn.Def, [&](const Json& C) {
