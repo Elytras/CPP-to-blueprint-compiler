@@ -4380,6 +4380,18 @@ def ue_name_marker():
         names = dumpexp.load(b)[3]
         assert not {'Compare_Function', 'Twice_Over'} & set(names), b
     assert run(base, 'Call')[0] == 6
+    # A parameter's marker: the interface's function, its implementation and a class function name the parameter so,
+    # UE_OUT still output-only (OutParm, no ReferenceParm), and the body reads and writes it by that name.
+    proves('names.ue-name-marker-param')
+    for b, fn, want in ((iface, 'Compare Function', {'A', 'B', 'A>B'}), (base, 'Compare Function', {'A', 'B', 'A>B'}),
+                        (base, 'Halve', {'X-Y', 'Half of'})):
+        pkg = invariants.Package(b)
+        props = {p.name: p for p in pkg.struct(pkg.find(fn)).props}
+        assert want <= set(props), (b, fn, set(props))
+        if 'A>B' in props:
+            assert props['A>B'].flags & 0x100 and not props['A>B'].flags & 0x8000000, hex(props['A>B'].flags)
+        assert not {'A_B', 'X_Y', 'Half_Of'} & set(dumpexp.load(b)[3]), b
+    assert run(base, 'CallHalve')[0] == 3
     # bpdecomp gives each function it respells its marker back, so the decompiled source cooks to the same names:
     content = base.replace(os.sep, '/').split('/FSD/Content/')[0] + '/FSD/Content'
     dec = tempfile.mkdtemp()
@@ -4396,8 +4408,8 @@ def ue_name_marker():
             assert want in src, (want, proc.stdout[-2000:] + proc.stderr[-2000:])
     finally:
         shutil.rmtree(dec, ignore_errors=True)
-    print('ok  UeNameMarker: an interface function, its implementation and a class function cook, are called and '
-          'decompile under their __UeName names')
+    print('ok  UeNameMarker: an interface function, its implementation, a class function and their parameters cook, '
+          'are called and decompile under their __UeName names')
 
 
 ue_name_marker()

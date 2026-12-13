@@ -522,6 +522,7 @@ Notes:
 |---|---|---|
 | <a id="names.index-0-7"></a>`Index_0 = 7;`, for a member the SDK spells `Index_0` | Write the SDK's spelling. Dumper-7 respells names that C++ cannot use: a clash gets a suffix (`Name` becomes `Name_0`), an illegal character becomes `_` (`Audio Flying` becomes `Audio_Flying`), and a leading digit becomes a word (`3P` becomes `ThreeP`). The SDK keeps the real name beside the member, and everything the compiler cooks uses the real name. | Yes |
 | <a id="names.ue-name-marker"></a>`struct UeMarkers { static constexpr const char *Compare_Function__UeName = "Compare Function"; };` in a class or interface | The function `Compare_Function` cooks as `Compare Function`, a name C++ cannot spell, as an editor names one. A call, an override and every class implementing the interface use that name, so a caller cooked against the editor's asset finds it. A variable takes a marker the same way. bpdecomp writes these for the names it respells. | Yes |
+| <a id="names.ue-name-marker-param"></a>`static constexpr const char *Compare_Function__A_B__UeName = "A>B";` in the same `struct UeMarkers` | The parameter `A_B` of `Compare_Function` cooks as `A>B`, as DRGLib's editor named that pin. The marker names the declaration's function and parameter in C++; an override and every class implementing the interface take it, and the body reads and writes the parameter by it. It combines with `UE_OUT(A_B)`. | Yes |
 | <a id="names.asset-ue-name"></a>`static constexpr const char *P_Tri_Jaw__UeName = "P_Tri-Jaw";` beside `UE_ASSET_DEFAULTS(UParticleSystem, P_Tri_Jaw)` | The asset cooks as `P_Tri-Jaw`, a name C++ cannot spell: its package, its object, its registry row and every `&P_Tri_Jaw` that points at it. bpdecomp writes the marker for an asset name it respells, so a decompiled `P_Tri-Jaw_Projectile_Explosion_A` cooks back under its own name. A marker that names no asset, struct or enum declared there is refused. | Yes |
 | <a id="names.class-gr-e-public-aactor"></a>`class Größe : public AActor { FName Umlaut = "Größe"; };` | Non-ASCII class, member and asset names, and non-ASCII name and string defaults, are cooked and registered correctly. | Yes |
 | <a id="names.using-ftarget-aactor"></a>`using FTarget = AActor;`, then `FTarget *Aimed;` | An alias of a UObject class is still an object reference, not an address. It works at namespace scope and at class scope. | Yes |
@@ -541,7 +542,8 @@ public:
 
 Notes:
 
-- Parameter names keep the C++ spelling. Calls pass arguments by position, so only an editor stub's pin names show it.
+- Parameter names keep the C++ spelling unless a `<Function>__<Parm>__UeName` marker respells one. Calls pass arguments by
+  position, so only an editor's pins show the name: an editor Blueprint overriding the function needs it to match.
 - A real name that is not ASCII and that Dumper-7 respelled (three members in the DRG dump) is not supported yet.
 - When a value of an alias type turns up in another class's function, the compiler finds the class by its name. If two
   classes share that name, the source is refused rather than compiled with the value typed as an address.

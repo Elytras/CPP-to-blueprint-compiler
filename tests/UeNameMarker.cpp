@@ -10,11 +10,13 @@ UE_MOD_PACKAGE("/Game/_ElytrasMods/UeNameMarker");
 class IOrdering {
 public:
   UE_INTERFACE;
+  UE_OUT(A_B);
   void Compare_Function(UObject *A, UObject *B, bool &A_B);
 
 private:
   struct UeMarkers {
     static constexpr const char *Compare_Function__UeName = "Compare Function";
+    static constexpr const char *Compare_Function__A_B__UeName = "A>B";   // a parameter, `<Function>__<Parm>__UeName`
   };
 };
 
@@ -28,9 +30,17 @@ public:
   }
   int32 Twice_Over(int32 X) { return 2 * X; }
   int32 Call() { return Twice_Over(3); }
+  void Halve(int32 X_Y, int32 &Half_Of) { Half_Of = X_Y / 2; }
+  int32 CallHalve() {
+    int32 R = 0;
+    Halve(7, R);
+    return R;
+  }
 
 private:
   struct UeMarkers {
     static constexpr const char *Twice_Over__UeName = "Twice Over";
+    static constexpr const char *Halve__X_Y__UeName = "X-Y";
+    static constexpr const char *Halve__Half_Of__UeName = "Half of";
   };
 };
