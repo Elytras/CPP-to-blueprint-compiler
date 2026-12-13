@@ -1,5 +1,6 @@
 ﻿#include "UeApi/Types.h"
 
+#include "UeApi/Engine.h"
 #include "UeApi/FSD.h"
 
 UE_MOD_PACKAGE("/Game/_ElytrasMods/UeNameMarker");
@@ -36,10 +37,14 @@ public:
     Halve(7, R);
     return R;
   }
+  // The editor's library statics name their world context `__WorldContext`; C++ keeps WorldContextObject, which
+  // makes it the world context of the calls that leave theirs out.
+  static APawn *PawnOf(UObject *WorldContextObject = nullptr) { return UGameplayStatics::GetPlayerPawn(0); }
 
 private:
   struct UeMarkers {
     static constexpr const char *Twice_Over__UeName = "Twice Over";
+    static constexpr const char *PawnOf__WorldContextObject__UeName = "__WorldContext";
     static constexpr const char *Halve__X_Y__UeName = "X-Y";
     static constexpr const char *Halve__Half_Of__UeName = "Half of";
   };

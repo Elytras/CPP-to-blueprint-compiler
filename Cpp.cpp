@@ -26258,8 +26258,13 @@ bool FCompiler::Generate(const FRecord& R, const std::string& OutDir, std::strin
         std::vector<FPropertyDef> Params;
         if (!LowerParams(M, Fn.Name, Params)) return false;
         CurrentWco.clear();
-        for (const std::string& PName : ParmNames(M))
-            if (IsStaticDecl(Decl) && CurrentWco.empty() && IsWcoName(PName)) CurrentWco = PName;
+        /* Found by its C++ name; read by its cooked one, `__WorldContext` as the editor names it, by a marker. */
+        if (IsStaticDecl(Decl))
+            ForEach(M, [&](const Json& C) {
+                if (Kind(C) != "ParmVarDecl" || !CurrentWco.empty() || !IsWcoName(Name(C))) return;
+                const auto U = ParmUeNames.find(C.value("id", std::string()));
+                CurrentWco = U == ParmUeNames.end() ? Name(C) : U->second;
+            });
 
         /* UE finds the return property by the exact name "ReturnValue". */
         const std::string FnQual = M["type"].value("qualType", std::string());

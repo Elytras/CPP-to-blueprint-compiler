@@ -4392,6 +4392,11 @@ def ue_name_marker():
             assert props['A>B'].flags & 0x100 and not props['A>B'].flags & 0x8000000, hex(props['A>B'].flags)
         assert not {'A_B', 'X_Y', 'Half_Of'} & set(dumpexp.load(b)[3]), b
     assert run(base, 'CallHalve')[0] == 3
+    # A static's world context cooked as the editor's `__WorldContext`: the calls that leave theirs out pass it.
+    pkg = invariants.Package(base)
+    assert [p.name for p in pkg.struct(pkg.find('PawnOf')).props if p.flags & 0x80 and not p.flags & 0x400] == ['__WorldContext']
+    other = Obj('Other_C')
+    assert VM(base, {'GetPlayerPawn': lambda vm, ctx, wco, i: wco}).call('PawnOf', __WorldContext=other) is other
     # bpdecomp gives each function it respells its marker back, so the decompiled source cooks to the same names:
     content = base.replace(os.sep, '/').split('/FSD/Content/')[0] + '/FSD/Content'
     dec = tempfile.mkdtemp()
@@ -4404,12 +4409,17 @@ def ue_name_marker():
             capture_output=True, text=True)
         src = ''.join(open(os.path.join(r, f), encoding='utf-8-sig').read() for r, _, fs in os.walk(dec) for f in fs
                       if f.endswith('.h'))
-        for want in ('Compare_Function__UeName = "Compare Function";', 'Twice_Over__UeName = "Twice Over";'):
+        for want in ('Compare_Function__UeName = "Compare Function";', 'Twice_Over__UeName = "Twice Over";',
+                     'Compare_Function__A_B__UeName = "A>B";', 'Halve__Half_of__UeName = "Half of";',
+                     'PawnOf__WorldContextObject__UeName = "__WorldContext";'):
             assert want in src, (want, proc.stdout[-2000:] + proc.stderr[-2000:])
+        # and UE_OUT to an output-only pin, where a reference parameter (Halve's) stays `T&` alone:
+        proves('parameters-and-return.ue-out')
+        assert 'UE_OUT(A_B);' in src and 'UE_OUT(Half_of)' not in src, src
     finally:
         shutil.rmtree(dec, ignore_errors=True)
-    print('ok  UeNameMarker: an interface function, its implementation, a class function and their parameters cook, '
-          'are called and decompile under their __UeName names')
+    print('ok  UeNameMarker: an interface function, its implementation, a class function and their parameters, a '
+          'static\'s __WorldContext among them, cook, are called and decompile under their __UeName names')
 
 
 ue_name_marker()
